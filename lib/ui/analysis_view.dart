@@ -67,36 +67,53 @@ class _AnalysisViewState extends State<AnalysisView> {
 
   @override
   Widget build(BuildContext context) {
-    final child = _error != null
-        ? _ErrorBody(error: _error!, onContinue: widget.onContinue)
-        : _summary != null
-            ? _DoneBody(
-                summary: _summary!,
-                roots: _p?.roots ?? const [],
-                previous: widget.previous,
-                onContinue: widget.onContinue,
-              )
-            : _RunningBody(progress: _p, elapsed: _clock.elapsed, footnote: widget.footnote);
     return _Backdrop(
-      child: Center(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.all(24),
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 520),
-            child: _Card(
-              child: AnimatedSwitcher(
-                duration: const Duration(milliseconds: 350),
-                switchInCurve: Curves.easeOutCubic,
-                transitionBuilder: (c, a) => FadeTransition(
-                  opacity: a,
-                  child: ScaleTransition(scale: Tween(begin: 0.97, end: 1.0).animate(a), child: c),
-                ),
-                child: child,
+      child: LayoutBuilder(builder: (context, box) {
+        // Desktop windows: side by side, everything on screen at once – no scrolling.
+        // Narrow screens (phones): one column that scrolls.
+        final wide = box.maxWidth >= 860 && box.maxHeight >= 460;
+        final child = _error != null
+            ? _ErrorBody(error: _error!, onContinue: widget.onContinue)
+            : _summary != null
+                ? _DoneBody(
+                    summary: _summary!,
+                    roots: _p?.roots ?? const [],
+                    previous: widget.previous,
+                    onContinue: widget.onContinue,
+                    wide: wide,
+                  )
+                : _RunningBody(progress: _p, elapsed: _clock.elapsed, footnote: widget.footnote, wide: wide);
+        final card = _Card(
+          compact: wide,
+          child: AnimatedSwitcher(
+            duration: const Duration(milliseconds: 350),
+            switchInCurve: Curves.easeOutCubic,
+            transitionBuilder: (c, a) => FadeTransition(
+              opacity: a,
+              child: ScaleTransition(scale: Tween(begin: 0.98, end: 1.0).animate(a), child: c),
+            ),
+            child: child,
+          ),
+        );
+        if (wide) {
+          return Center(
+            child: Padding(
+              padding: const EdgeInsets.all(24),
+              child: SizedBox(
+                width: math.min(box.maxWidth - 48, 1180),
+                height: math.min(box.maxHeight - 48, 720),
+                child: card,
               ),
             ),
+          );
+        }
+        return Center(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(24),
+            child: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 520), child: card),
           ),
-        ),
-      ),
+        );
+      }),
     );
   }
 }
@@ -104,10 +121,11 @@ class _AnalysisViewState extends State<AnalysisView> {
 // ------------------------------------------------------------------ running
 
 class _RunningBody extends StatelessWidget {
-  const _RunningBody({required this.progress, required this.elapsed, this.footnote});
+  const _RunningBody({required this.progress, required this.elapsed, this.footnote, this.wide = false});
   final IndexProgress? progress;
   final Duration elapsed;
   final String? footnote;
+  final bool wide;
 
   @override
   Widget build(BuildContext context) {
@@ -128,10 +146,29 @@ class _RunningBody extends StatelessWidget {
       _ => 'Wrapping up',
     };
 
-    return Column(
+    final roots = p?.roots ?? const <RootProgress>[];
+    final note = Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+      Icon(Icons.info_outline_rounded, size: 14, color: cs.onSurfaceVariant),
+      const SizedBox(width: 6),
+      Flexible(
+        child: Text(
+          footnote ??
+              'Search opens once every document in every folder and drive is read. Images and videos are read next, in the background.',
+          textAlign: TextAlign.center,
+          style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+        ),
+      ),
+    ]);
+    return _Split(
       key: const ValueKey('running'),
-      mainAxisSize: MainAxisSize.min,
-      children: [
+      wide: wide,
+      right: wide
+          ? _RootPanel(roots: roots, scanning: !reading, fraction: frac)
+          : roots.isEmpty
+              ? null
+              : _RootList(roots: roots, scanning: !reading),
+      footer: note,
+      left: [
         _Ring(
           value: frac,
           // While scanning there is no total yet: a spinning arc, and the exact count.
@@ -168,8 +205,6 @@ class _RunningBody extends StatelessWidget {
         _Steps(active: step),
         const SizedBox(height: 22),
         Row(children: [
-          _Stat(icon: Icons.folder_copy_outlined, label: 'Files scanned', value: p?.scanned ?? 0),
-          const SizedBox(width: 10),
           _Stat(icon: Icons.task_alt_rounded, label: 'Files analysed', value: analysed),
           const SizedBox(width: 10),
           _Stat(
@@ -180,25 +215,123 @@ class _RunningBody extends StatelessWidget {
         ]),
         const SizedBox(height: 16),
         _CurrentFile(path: p?.current),
-        if (p != null && p.roots.isNotEmpty) ...[
-          const SizedBox(height: 20),
-          _RootList(roots: p.roots, scanning: !reading),
-        ],
-        const SizedBox(height: 18),
-        Row(mainAxisAlignment: MainAxisAlignment.center, children: [
-          Icon(Icons.info_outline_rounded, size: 14, color: cs.onSurfaceVariant),
-          const SizedBox(width: 6),
-          Flexible(
-            child: Text(
-              footnote ??
-                  'Search opens once every document in every folder and drive is read. Images and videos are read next, in the background.',
-              textAlign: TextAlign.center,
-              style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
-            ),
-          ),
-        ]),
       ],
     );
+  }
+}
+
+/// Wide: [left] column beside [right] panel, nothing scrolls (the left side shrinks to
+/// fit a short window). Narrow: one column, [right] below [left].
+class _Split extends StatelessWidget {
+  const _Split({super.key, required this.wide, required this.left, this.right, this.footer});
+  final bool wide;
+  final List<Widget> left;
+  final Widget? right;
+  final Widget? footer;
+
+  @override
+  Widget build(BuildContext context) {
+    if (!wide) {
+      return Column(mainAxisSize: MainAxisSize.min, children: [
+        ...left,
+        if (right != null) ...[const SizedBox(height: 20), right!],
+        if (footer != null) ...[const SizedBox(height: 18), footer!],
+      ]);
+    }
+    const leftWidth = 360.0;
+    return Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      SizedBox(
+        width: leftWidth,
+        child: Center(
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: SizedBox(
+              width: leftWidth,
+              child: Column(mainAxisSize: MainAxisSize.min, children: [
+                ...left,
+                if (footer != null) ...[const SizedBox(height: 16), footer!],
+              ]),
+            ),
+          ),
+        ),
+      ),
+      Container(
+        width: 1,
+        margin: const EdgeInsets.symmetric(horizontal: 28),
+        color: Theme.of(context).colorScheme.outlineVariant,
+      ),
+      Expanded(child: right ?? const SizedBox()),
+    ]);
+  }
+}
+
+/// Wide layout: every folder and drive as a tile in a grid, under an overall bar.
+class _RootPanel extends StatelessWidget {
+  const _RootPanel({required this.roots, required this.scanning, required this.fraction});
+  final List<RootProgress> roots;
+  final bool scanning;
+  final double fraction;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+    bool show(RootProgress r) => scanning || r.files > 0;
+    final shown = [
+      for (final r in roots) if (!r.drive && show(r)) r,
+      for (final r in roots) if (r.drive && show(r)) r,
+    ];
+    final folders = shown.where((r) => !r.drive).length;
+    final drives = shown.length - folders;
+    final done = !scanning && fraction >= 1;
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      Row(crossAxisAlignment: CrossAxisAlignment.end, children: [
+        Expanded(
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text('Folders & drives', style: tt.titleLarge?.copyWith(fontWeight: FontWeight.w700, letterSpacing: -0.3)),
+            const SizedBox(height: 2),
+            Text(
+              shown.isEmpty
+                  ? 'Looking for folders and drives…'
+                  : '$folders ${folders == 1 ? 'folder' : 'folders'}  ·  $drives ${drives == 1 ? 'drive' : 'drives'}',
+              style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+            ),
+          ]),
+        ),
+        Text(
+          scanning ? 'Scanning…' : '${(fraction * 100).floor()}%',
+          style: tt.titleLarge?.copyWith(
+            fontWeight: FontWeight.w800,
+            color: done ? _green : _brand,
+            fontFeatures: const [FontFeature.tabularFigures()],
+          ),
+        ),
+      ]),
+      const SizedBox(height: 10),
+      ClipRRect(
+        borderRadius: BorderRadius.circular(4),
+        child: LinearProgressIndicator(
+          value: scanning ? null : fraction,
+          minHeight: 8,
+          backgroundColor: cs.surfaceContainerHigh,
+          color: done ? _green : _brand,
+        ),
+      ),
+      const SizedBox(height: 18),
+      Expanded(
+        child: GridView.builder(
+          padding: EdgeInsets.zero,
+          gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+            maxCrossAxisExtent: 400,
+            mainAxisExtent: 74,
+            mainAxisSpacing: 10,
+            crossAxisSpacing: 10,
+          ),
+          itemCount: shown.length,
+          itemBuilder: (_, i) => _RootRow(root: shown[i], scanning: scanning, compact: true),
+        ),
+      ),
+    ]);
   }
 }
 
@@ -249,9 +382,12 @@ class _SectionLabel extends StatelessWidget {
 }
 
 class _RootRow extends StatelessWidget {
-  const _RootRow({required this.root, required this.scanning});
+  const _RootRow({required this.root, required this.scanning, this.compact = false});
   final RootProgress root;
   final bool scanning;
+
+  /// A grid tile: no outer margin, one line of detail (the full text is in the tooltip).
+  final bool compact;
 
   @override
   Widget build(BuildContext context) {
@@ -264,8 +400,12 @@ class _RootRow extends StatelessWidget {
         ? '${formatCount(r.files)} ${r.files == 1 ? 'file' : 'files'} found'
         : '${formatCount(r.analysed)} of ${formatCount(r.total)} files analysed'
             '${r.background > 0 ? '  ·  ${formatCount(r.background)} images & videos next' : ''}';
-    return Container(
-      margin: const EdgeInsets.only(bottom: 6),
+    final small = tt.labelSmall?.copyWith(
+      color: cs.onSurfaceVariant,
+      fontFeatures: const [FontFeature.tabularFigures()],
+    );
+    final tile = Container(
+      margin: compact ? null : const EdgeInsets.only(bottom: 6),
       padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
       decoration: BoxDecoration(
         color: cs.surface,
@@ -288,7 +428,7 @@ class _RootRow extends StatelessWidget {
             Row(children: [
               Expanded(
                 child: Tooltip(
-                  message: r.path,
+                  message: compact ? '' : r.path,
                   child: Text(r.label,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
@@ -314,16 +454,32 @@ class _RootRow extends StatelessWidget {
               ),
             ),
             const SizedBox(height: 5),
-            Text(detail,
-                maxLines: 2,
-                style: tt.labelSmall?.copyWith(
-                  color: cs.onSurfaceVariant,
-                  fontFeatures: const [FontFeature.tabularFigures()],
-                )),
+            if (compact)
+              // One tidy line: files analysed, and images & videos waiting as an icon count.
+              Row(children: [
+                Expanded(
+                  child: Text(
+                    scanning
+                        ? '${formatCount(r.files)} ${r.files == 1 ? 'file' : 'files'} found'
+                        : '${formatCount(r.analysed)} of ${formatCount(r.total)} analysed',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: small,
+                  ),
+                ),
+                if (!scanning && r.background > 0) ...[
+                  Icon(Icons.perm_media_outlined, size: 12, color: cs.onSurfaceVariant),
+                  const SizedBox(width: 3),
+                  Text(formatCount(r.background), style: small),
+                ],
+              ])
+            else
+              Text(detail, maxLines: 2, overflow: TextOverflow.ellipsis, style: small),
           ]),
         ),
       ]),
     );
+    return compact ? Tooltip(message: '${r.path}\n$detail', child: tile) : tile;
   }
 }
 
@@ -591,7 +747,14 @@ class _CurrentFile extends StatelessWidget {
 
 /// Everything is read: shows the summary briefly, then opens Search by itself.
 class _DoneBody extends StatefulWidget {
-  const _DoneBody({required this.summary, required this.onContinue, this.roots = const [], this.previous});
+  const _DoneBody({
+    required this.summary,
+    required this.onContinue,
+    this.roots = const [],
+    this.previous,
+    this.wide = false,
+  });
+  final bool wide;
   final IndexSummary summary;
   final List<RootProgress> roots;
   final TimingSnapshot? previous;
@@ -636,10 +799,30 @@ class _DoneBodyState extends State<_DoneBody> {
     final previous = widget.previous;
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
-    return Column(
+    final roots = widget.roots;
+    return _Split(
       key: const ValueKey('done'),
-      mainAxisSize: MainAxisSize.min,
-      children: [
+      wide: widget.wide,
+      right: widget.wide
+          ? _RootPanel(roots: roots, scanning: false, fraction: 1)
+          : roots.isEmpty
+              ? null
+              : _RootList(roots: roots, scanning: false),
+      footer: Column(children: [
+        _TimerCard(indexTime: summary.elapsed, previous: previous),
+        const SizedBox(height: 20),
+        SizedBox(
+          width: double.infinity,
+          height: 52,
+          child: FilledButton.icon(
+            onPressed: _go,
+            icon: const Icon(Icons.arrow_forward_rounded),
+            label: Text('Start searching  ·  opens in $_left s'),
+            style: FilledButton.styleFrom(textStyle: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
+          ),
+        ),
+      ]),
+      left: [
         TweenAnimationBuilder<double>(
           tween: Tween(begin: 0.6, end: 1),
           duration: const Duration(milliseconds: 500),
@@ -689,23 +872,6 @@ class _DoneBodyState extends State<_DoneBody> {
             _SummaryTile(Icons.speed_rounded, summary.filesPerSecond.toStringAsFixed(0), 'Files per second'),
             _SummaryTile(Icons.timer_outlined, formatSeconds(summary.elapsed), 'Indexing time'),
           ],
-        ),
-        if (widget.roots.isNotEmpty) ...[
-          const SizedBox(height: 16),
-          _RootList(roots: widget.roots, scanning: false),
-        ],
-        const SizedBox(height: 12),
-        _TimerCard(indexTime: summary.elapsed, previous: previous),
-        const SizedBox(height: 24),
-        SizedBox(
-          width: double.infinity,
-          height: 52,
-          child: FilledButton.icon(
-            onPressed: _go,
-            icon: const Icon(Icons.arrow_forward_rounded),
-            label: Text('Start searching  ·  opens in $_left s'),
-            style: FilledButton.styleFrom(textStyle: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
-          ),
         ),
       ],
     );
@@ -862,14 +1028,17 @@ class _ErrorBody extends StatelessWidget {
 // ------------------------------------------------------------------ shell
 
 class _Card extends StatelessWidget {
-  const _Card({required this.child});
+  const _Card({required this.child, this.compact = false});
   final Widget child;
+
+  /// Wide layout: a little less padding, so more fits without scrolling.
+  final bool compact;
 
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     return Container(
-      padding: const EdgeInsets.fromLTRB(28, 32, 28, 28),
+      padding: compact ? const EdgeInsets.all(28) : const EdgeInsets.fromLTRB(28, 32, 28, 28),
       decoration: BoxDecoration(
         color: Colors.white,
         borderRadius: BorderRadius.circular(24),
