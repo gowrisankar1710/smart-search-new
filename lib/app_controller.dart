@@ -99,6 +99,17 @@ class AppController extends ChangeNotifier {
   DateTime _lastNotify = DateTime(2000);
   DateTime _lastAutoScan = DateTime(2000);
 
+  /// A disk walk of every root (drives D:, E:… included) has finished this session.
+  bool _fullScanDone = false;
+
+  /// The run in progress only reads files already found (started by [startBackground]).
+  bool _readingOnly = false;
+  bool _preempting = false;
+
+  bool get _scanDue =>
+      DateTime.now().difference(_lastAutoScan) >=
+      (watcher.active ? kWatchedRescanInterval : kAutoScanInterval);
+
   /// Background reading stays gentle – a quarter of the cores for documents and for
   /// pictures, but at least two of each (one each made a big first index take hours on
   /// 4-core PCs). Picture reading runs at low priority in the OS engines, and the UI
@@ -273,20 +284,28 @@ class AppController extends ChangeNotifier {
   }
 
   void _autoScan() {
-    if (!ready || contentLoading != null || !store.initialDone || indexer.isRunning || roots.isEmpty) {
+    if (!ready || contentLoading != null || !store.initialDone || roots.isEmpty) return;
+    // Watched folders report new files at once; the full disk walk is then only a safety net.
+    final scanDue = _scanDue;
+    if (indexer.isRunning) {
+      // Reading what was already found (large files, videos at minutes each) can go on
+      // for hours. Until the drives have been walked once, it must not hold that walk
+      // up – drive D: and the others would stay unsearched. Stop it; the walk's run
+      // reads the files too.
+      if (scanDue && !_fullScanDone && _readingOnly && !_preempting) {
+        _preempting = true;
+        unawaited(indexer.cancel().whenComplete(() => _preempting = false));
+      }
       return;
     }
     final readFiles = store.backgroundEnabled;
     final now = DateTime.now();
     final hasWork = readFiles && store.files.values.any((f) => f.isPending);
-    // Watched folders report new files at once; the full disk walk is then only a safety net.
-    final every = watcher.active ? kWatchedRescanInterval : kAutoScanInterval;
-    final scanDue = now.difference(_lastAutoScan) >= every;
     if (!hasWork && !scanDue) return;
     if (scanDue) _lastAutoScan = now;
     unawaited(() async {
       try {
-        await indexer.run(
+        final summary = await indexer.run(
           roots: roots,
           skipPaths: Locations.skipPaths(),
           scan: scanDue,
@@ -297,6 +316,7 @@ class AppController extends ChangeNotifier {
             if (pr.phase == IndexPhase.analysing) _onProgress(pr);
           },
         );
+        if (scanDue && summary.scanComplete) _fullScanDone = true;
       } catch (_) {
       } finally {
         backgroundProgress = null;
@@ -532,16 +552,13 @@ class AppController extends ChangeNotifier {
   }
 
   /// Personal folders (Desktop, Documents, Downloads, Pictures, Videos, Music, OneDrive,
-  /// folders the user added) – what the Timer screen waits for.
+  /// folders the user added): not whole drives.
   List<ScanRoot> get personalRoots => [for (final r in roots) if (!r.wholeDrive) r];
 
-  /// Whole drives are read in the background after Search opens.
-  bool get hasWholeDrives => roots.any((r) => r.wholeDrive);
-
-  /// A full analysis of the personal folders (or [only]): finds every file and reads
-  /// every document and image up to [quickReadBytes] before returning, so Search opens
-  /// with them searchable. Larger files, videos (minutes each) and whole drives follow
-  /// in the background.
+  /// A full analysis of every folder and drive (or [only]): walks all of them and reads
+  /// every document, whatever its size and however long it takes, before returning, so
+  /// Search opens with all of them searchable. Images and videos (OCR, minutes per
+  /// video) are read next, in the background.
   /// Used on first launch, for re-analysis and new folders.
   Future<IndexSummary> analyse(
       {required void Function(IndexProgress) onProgress,
@@ -550,16 +567,19 @@ class AppController extends ChangeNotifier {
     backgroundProgress = null;
     _rewatch(); // the user has started: files added while this runs join it
     final summary = await indexer.run(
-      roots: only ?? personalRoots,
+      roots: only ?? roots,
       skipPaths: Locations.skipPaths(),
       onProgress: onProgress,
-      budget: kAnalysisBudget, // hard limit, any number of files; the rest follows in the background
       videos: false,
-      quick: true, // large files follow in the background, smallest first
+      images: false, // images and videos: background, after Search opens
     );
-    // Drives next – or the rest of the folders, if the time limit cut the disk walk
-    // short: the background scan starts as soon as Search is open.
-    if ((only == null && hasWholeDrives) || !summary.scanComplete) _lastAutoScan = DateTime(2000);
+    if (only == null && summary.scanComplete) {
+      // Every root was just walked: the next walk is the usual periodic one.
+      _fullScanDone = true;
+      _lastAutoScan = DateTime.now();
+    } else if (!summary.scanComplete) {
+      _lastAutoScan = DateTime(2000);
+    }
     store
       ..lastIndexTime = summary.elapsed
       ..lastIndexAt = DateTime.now();
@@ -696,6 +716,10 @@ class AppController extends ChangeNotifier {
   void startBackground() {
     if (!store.backgroundEnabled || indexer.isRunning) return;
     if (!store.files.values.any((f) => f.isPending)) return;
+    // The drives haven't been walked yet and the walk is due: it starts within seconds
+    // (_autoScan) and reads the files as well.
+    if (!_fullScanDone && _scanDue && store.initialDone) return;
+    _readingOnly = true;
     unawaited(() async {
       try {
         await indexer.run(
@@ -707,6 +731,7 @@ class AppController extends ChangeNotifier {
           onProgress: _onProgress,
         );
       } finally {
+        _readingOnly = false;
         backgroundProgress = null;
         revision++;
         notifyListeners();

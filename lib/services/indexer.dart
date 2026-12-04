@@ -18,6 +18,38 @@ import 'video_service.dart';
 
 enum IndexPhase { preparing, scanning, analysing, done }
 
+/// How far one folder or drive has got. Files are counted under the most specific root
+/// that holds them: Desktop's files under Desktop, not again under Home or drive C:.
+class RootProgress {
+  const RootProgress({
+    required this.path,
+    required this.label,
+    required this.drive,
+    required this.files,
+    required this.analysed,
+    required this.background,
+  });
+  final String path;
+  final String label;
+
+  /// A whole drive (D:, an external disk) rather than a folder.
+  final bool drive;
+
+  /// Files found in it so far (exact).
+  final int files;
+
+  /// Files fully analysed: contents read, or nothing inside to read.
+  final int analysed;
+
+  /// Images and videos left for the background reading after this run.
+  final int background;
+
+  /// Files this run handles: everything found except what the background reads.
+  int get total => max(0, files - background);
+
+  double get fraction => total == 0 ? 1 : (analysed / total).clamp(0.0, 1.0);
+}
+
 class IndexProgress {
   const IndexProgress({
     required this.phase,
@@ -37,6 +69,8 @@ class IndexProgress {
     this.videoCount = 0,
     this.timeLeft,
     this.videoTimeLeft,
+    this.scanned = 0,
+    this.roots = const [],
   });
   final IndexPhase phase;
   final int found;
@@ -65,6 +99,21 @@ class IndexProgress {
 
   /// About how long until the video being read now is done. Null early on.
   final Duration? videoTimeLeft;
+
+  /// Files the disk walk of this run has found so far (exact, not an estimate).
+  final int scanned;
+
+  /// Per folder / drive progress, in the order the roots were given.
+  final List<RootProgress> roots;
+
+  /// Files analysed so far across every root (exact).
+  int get rootsAnalysed => roots.fold(0, (a, r) => a + r.analysed);
+
+  /// Share of every root's files analysed, 0–1.
+  double get rootsFraction {
+    final total = roots.fold(0, (a, r) => a + r.total);
+    return total == 0 ? 1 : (rootsAnalysed / total).clamp(0.0, 1.0);
+  }
 
   /// Share of this run's files read so far, 0–1.
   double get fraction {
@@ -169,6 +218,7 @@ class Indexer {
     bool scan = true,
     bool analyze = true,
     bool videos = true,
+    bool images = true,
     bool quick = false,
     int? maxWorkers,
     int? ocrReaders,
@@ -231,12 +281,88 @@ class Indexer {
     final analysisClock = Stopwatch();
     var lastEmit = DateTime(2000);
     var scanComplete = true;
+    var scanned = 0;
+    // Videos are read only by runs without a time limit.
+    final readVideos = videos && budget == null;
+
+    // ---- per folder / drive progress. A file belongs to the most specific root that
+    // holds it (Desktop, not Home or drive C:), so no file is counted twice.
+    final foldCase = Platform.isWindows || Platform.isMacOS;
+    String rootKey(String s) => foldCase ? s.toLowerCase() : s;
+    final rootKeys = [for (final r in roots) rootKey(p.normalize(r.path))];
+    final byDepth = List.generate(roots.length, (i) => i)
+      ..sort((a, b) => rootKeys[b].length.compareTo(rootKeys[a].length));
+    int ownerOf(String path) {
+      final k = rootKey(path);
+      for (final i in byDepth) {
+        final r = rootKeys[i];
+        if (k.length > r.length &&
+            k.startsWith(r) &&
+            (r.endsWith(p.separator) || k[r.length] == p.separator)) {
+          return i;
+        }
+      }
+      return -1;
+    }
+
+    final rFiles = List.filled(roots.length, 0);
+    final rDone = List.filled(roots.length, 0);
+    final rBackground = List.filled(roots.length, 0);
+    bool leftForBackground(IndexedFile f) =>
+        deferred.contains(f) || (!images && f.needsOcr) || (!readVideos && f.needsVideo);
+    void countFile(int i, IndexedFile f) {
+      rFiles[i]++;
+      if (!f.isPending) {
+        rDone[i]++;
+      } else if (leftForBackground(f)) {
+        rBackground[i]++;
+      }
+    }
+
+    /// Counts every root again from the store: after the disk walk, and whenever
+    /// statuses changed in bulk.
+    void recountRoots() {
+      if (roots.isEmpty) return;
+      rFiles.fillRange(0, roots.length, 0);
+      rDone.fillRange(0, roots.length, 0);
+      rBackground.fillRange(0, roots.length, 0);
+      for (final f in store.files.values) {
+        final i = ownerOf(f.path);
+        if (i >= 0) countFile(i, f);
+      }
+    }
+
+    /// [f] is finished (read, failed or nothing inside to read).
+    void doneWith(IndexedFile f, [int n = 1]) {
+      final i = ownerOf(f.path);
+      if (i >= 0) rDone[i] += n;
+    }
+
+    var rootsStale = false;
+    var lastRecount = DateTime(2000);
+
+    List<RootProgress> rootSnapshot() => [
+          for (var i = 0; i < roots.length; i++)
+            RootProgress(
+              path: roots[i].path,
+              label: roots[i].label,
+              drive: roots[i].wholeDrive,
+              files: rFiles[i],
+              analysed: rDone[i],
+              background: rBackground[i],
+            ),
+        ];
 
     void emit({bool force = false}) {
       if (analysed > 0) unsaved = store.dirty = true;
       final now = DateTime.now();
       if (!force && now.difference(lastEmit).inMilliseconds < 120) return;
       lastEmit = now;
+      if (rootsStale && now.difference(lastRecount).inSeconds >= 2) {
+        rootsStale = false;
+        lastRecount = now;
+        recountRoots();
+      }
       final secs = analysisClock.elapsedMilliseconds / 1000;
       Duration? timeLeft, videoTimeLeft;
       if (phase == IndexPhase.analysing) {
@@ -279,6 +405,8 @@ class Indexer {
         videoCount: videoCount,
         timeLeft: timeLeft,
         videoTimeLeft: videoTimeLeft,
+        scanned: scanned,
+        roots: rootSnapshot(),
       ));
     }
 
@@ -303,9 +431,13 @@ class Indexer {
             final size = batch[i + 1] as int;
             final ms = batch[i + 2] as int;
             seen.add(path);
+            scanned++;
+            final owner = ownerOf(path);
             final old = store.files[path];
-            if (old != null && old.size == size && old.modifiedMs == ms)
+            if (old != null && old.size == size && old.modifiedMs == ms) {
+              if (owner >= 0) countFile(owner, old);
               continue;
+            }
             if (old == null) {
               found++;
             } else if (old.isPending) {
@@ -320,6 +452,7 @@ class Indexer {
             store.files[path] = f;
             store.dirty = true;
             engine.upsert(f, contentTf: const {});
+            if (owner >= 0) countFile(owner, f);
             current = path;
           }
           emit();
@@ -374,7 +507,7 @@ class Indexer {
 
         final ocrOk = await ocr.isAvailable();
         bool ocrSized(IndexedFile f) => f.size <= 30 * 1024 * 1024;
-        if (ocrOk) {
+        if (ocrOk && images) {
           // Images skipped earlier because OCR was missing get another chance.
           for (final f in store.files.values) {
             if (f.status == IndexStatus.nameOnly &&
@@ -387,7 +520,9 @@ class Indexer {
         }
         _willAnalyse = false;
         final ocrQ = <IndexedFile>[];
-        for (final f in store.files.values.where((f) => f.needsOcr)) {
+        // Documents-only run: images and scanned PDFs stay queued for the background.
+        if (!images) pending -= store.files.values.where((f) => f.needsOcr).length;
+        for (final f in store.files.values.where((f) => images && f.needsOcr)) {
           if (ocrOk && ocrSized(f)) {
             if (tooBig(f, ocr: true)) {
               if (deferred.add(f)) pending--;
@@ -401,6 +536,8 @@ class Indexer {
         }
         ocrQ.sort(bySize);
         final pdfOcr = ocrOk && ocr.readsPdf;
+        if (!readVideos) pending -= store.files.values.where((f) => f.needsVideo).length;
+        recountRoots();
 
         analysisClock.start();
         emit(force: true);
@@ -424,6 +561,7 @@ class Indexer {
             if (f.size > maxExtractBytes(f.ext)) {
               f.status = IndexStatus.nameOnly;
               pending--;
+              doneWith(f);
               continue;
             }
             if (deadline != null) {
@@ -477,18 +615,23 @@ class Indexer {
                     ..status = IndexStatus.indexed;
                   engine.upsert(f, contentTf: r.termFreq);
                 }
+                var finished = true;
                 if (pdfOcr && f.ext == 'pdf' && f.content.trim().length < 20 && ocrSized(f)) {
                   // No text layer – a scanned / image-only PDF. Read its pages with OCR.
                   f
                     ..source = ContentSource.ocr
                     ..status = IndexStatus.pending;
-                  if (tooBig(f, ocr: true)) {
-                    deferred.add(f); // many pages to OCR – the background run reads it
+                  if (!images || tooBig(f, ocr: true)) {
+                    deferred.add(f); // the background run reads its pages
+                    final i = ownerOf(f.path);
+                    if (i >= 0) rBackground[i]++;
                   } else {
                     ocrQ.add(f);
                     pending++;
                   }
+                  finished = false; // counted when its pages are read
                 }
+                if (finished) doneWith(f);
                 analysed++;
                 pending--;
                 bytesDone += f.size;
@@ -543,6 +686,7 @@ class Indexer {
             } finally {
               busy--;
             }
+            doneWith(f);
             analysed++;
             pending--;
             bytesDone += f.size;
@@ -558,11 +702,9 @@ class Indexer {
         }
         // Videos: background runs only – one can take minutes. Runs that leave them out
         // don't count them as left to read; they stay queued for the next run.
-        final readVideos = videos && deadline == null;
         final videoQ = readVideos
             ? (store.files.values.where((f) => f.needsVideo).toList()..sort(bySize))
             : <IndexedFile>[];
-        if (!readVideos) pending -= store.files.values.where((f) => f.needsVideo).length;
         videosLeft = videoQ.length;
         var vi = 0;
         var videoLanes = 0;
@@ -618,6 +760,7 @@ class Indexer {
               busy--;
               videoPath = null;
             }
+            doneWith(f);
             analysed++;
             pending--;
             videosDone++;
@@ -640,7 +783,7 @@ class Indexer {
         final lanes = <Future<void>>[
           for (final w in List.of(_workers)) textLane(w),
           if (videoQ.isNotEmpty) videoLane(),
-          if (ocrQ.isNotEmpty || (pdfOcr && textQ.any((f) => f.ext == 'pdf')))
+          if (images && (ocrQ.isNotEmpty || (pdfOcr && textQ.any((f) => f.ext == 'pdf'))))
             for (var i = 0; i < (ocrReaders ?? ocr.parallelism); i++) ocrLaneCounted(),
         ];
 
@@ -665,7 +808,9 @@ class Indexer {
         if (live) {
           _enqueue = (f) {
             if (timeUp()) return false;
+            rootsStale = true; // new or changed: the folder counts are redone shortly
             if (tooBig(f, ocr: f.needsOcr)) return false; // the background run after this reads it
+            if (!images && f.needsOcr) return false; // documents-only run: the next one reads it
             if (f.needsVideo) {
               if (!readVideos) return false; // the next run reads it
               videoQ.add(f);
@@ -718,8 +863,9 @@ class Indexer {
     phase = IndexPhase.done;
     if (analyze) store.lastRun = DateTime.now();
     final left = store.files.values
-        .where((f) => f.isPending && (videos || !f.needsVideo) && !deferred.contains(f))
+        .where((f) => f.isPending && !leftForBackground(f))
         .length;
+    final background = store.files.values.where((f) => f.isPending && leftForBackground(f)).length;
     pending = left;
     final secs = max(0.001, analysisClock.elapsedMilliseconds / 1000);
     emit(force: true);
@@ -732,7 +878,7 @@ class Indexer {
       elapsed: sw.elapsed,
       filesPerSecond: analysed / secs,
       hitTimeLimit: deadline != null && left > 0,
-      deferred: deferred.where((f) => f.isPending).length,
+      deferred: background,
       scanComplete: scanComplete,
     );
   }

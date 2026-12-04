@@ -12,7 +12,8 @@ const _brand = Brand.blue;
 const _accent = Brand.teal;
 const _green = Brand.teal;
 
-/// Live view of a time-boxed analysis: countdown ring, step tracker, live counters, summary.
+/// Live view of the analysis: overall ring, step tracker, exact counters, per folder and
+/// per drive progress, summary.
 class AnalysisView extends StatefulWidget {
   const AnalysisView({super.key, required this.start, required this.onContinue, this.previous, this.footnote});
 
@@ -69,7 +70,12 @@ class _AnalysisViewState extends State<AnalysisView> {
     final child = _error != null
         ? _ErrorBody(error: _error!, onContinue: widget.onContinue)
         : _summary != null
-            ? _DoneBody(summary: _summary!, previous: widget.previous, onContinue: widget.onContinue)
+            ? _DoneBody(
+                summary: _summary!,
+                roots: _p?.roots ?? const [],
+                previous: widget.previous,
+                onContinue: widget.onContinue,
+              )
             : _RunningBody(progress: _p, elapsed: _clock.elapsed, footnote: widget.footnote);
     return _Backdrop(
       child: Center(
@@ -109,18 +115,16 @@ class _RunningBody extends StatelessWidget {
     final tt = Theme.of(context).textTheme;
     final p = progress;
     final reading = p?.phase == IndexPhase.analysing || p?.phase == IndexPhase.done;
-    final toRead = (p?.analysed ?? 0) + (p?.remaining ?? 0);
-    final frac = !reading || toRead == 0 ? 0.0 : (p!.analysed / toRead).clamp(0.0, 1.0);
-    final video = p?.current != null && _isVideo(p!.current!);
+    final frac = reading ? p!.rootsFraction : 0.0;
+    final analysed = p?.rootsAnalysed ?? 0;
     final step = switch (p?.phase) {
       IndexPhase.analysing => 1,
       IndexPhase.done => 2,
       _ => 0,
     };
     final headline = switch (step) {
-      0 => 'Finding your files',
-      1 when video => 'Watching videos',
-      1 => 'Reading documents & images',
+      0 => 'Scanning folders & drives',
+      1 => 'Reading documents',
       _ => 'Wrapping up',
     };
 
@@ -130,9 +134,11 @@ class _RunningBody extends StatelessWidget {
       children: [
         _Ring(
           value: frac,
+          // While scanning there is no total yet: a spinning arc, and the exact count.
+          spin: reading ? null : elapsed.inMilliseconds / 1000 * math.pi * 1.6,
           child: Column(mainAxisSize: MainAxisSize.min, children: [
             Text(
-              reading ? '${(frac * 100).floor()}%' : formatCount(p?.found ?? 0),
+              reading ? '${(frac * 100).floor()}%' : formatCount(p?.scanned ?? 0),
               style: tt.displaySmall?.copyWith(
                 fontWeight: FontWeight.w800,
                 letterSpacing: -1,
@@ -141,12 +147,12 @@ class _RunningBody extends StatelessWidget {
             ),
             const SizedBox(height: 2),
             Text(
-              reading ? '${formatCount(p?.remaining ?? 0)} left to read' : 'files found',
+              reading ? '${formatCount(analysed)} files analysed' : 'files scanned',
               style: tt.labelMedium?.copyWith(color: cs.onSurfaceVariant),
             ),
           ]),
         ),
-        const SizedBox(height: 26),
+        const SizedBox(height: 22),
         Text(headline, style: tt.titleLarge?.copyWith(fontWeight: FontWeight.w700, letterSpacing: -0.3)),
         const SizedBox(height: 10),
         _Pill(
@@ -158,13 +164,13 @@ class _RunningBody extends StatelessWidget {
           'Everything stays on this device',
           style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
         ),
-        const SizedBox(height: 24),
+        const SizedBox(height: 22),
         _Steps(active: step),
-        const SizedBox(height: 24),
+        const SizedBox(height: 22),
         Row(children: [
-          _Stat(icon: Icons.folder_copy_outlined, label: 'Files found', value: p?.found ?? 0),
+          _Stat(icon: Icons.folder_copy_outlined, label: 'Files scanned', value: p?.scanned ?? 0),
           const SizedBox(width: 10),
-          _Stat(icon: Icons.menu_book_outlined, label: 'Read inside', value: p?.analysed ?? 0),
+          _Stat(icon: Icons.task_alt_rounded, label: 'Files analysed', value: analysed),
           const SizedBox(width: 10),
           _Stat(
             icon: Icons.speed_rounded,
@@ -174,13 +180,18 @@ class _RunningBody extends StatelessWidget {
         ]),
         const SizedBox(height: 16),
         _CurrentFile(path: p?.current),
+        if (p != null && p.roots.isNotEmpty) ...[
+          const SizedBox(height: 20),
+          _RootList(roots: p.roots, scanning: !reading),
+        ],
         const SizedBox(height: 18),
         Row(mainAxisAlignment: MainAxisAlignment.center, children: [
           Icon(Icons.info_outline_rounded, size: 14, color: cs.onSurfaceVariant),
           const SizedBox(width: 6),
           Flexible(
             child: Text(
-              footnote ?? 'Search opens by itself once your documents and images are read. Large files and videos are read in the background.',
+              footnote ??
+                  'Search opens once every document in every folder and drive is read. Images and videos are read next, in the background.',
               textAlign: TextAlign.center,
               style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
             ),
@@ -191,17 +202,139 @@ class _RunningBody extends StatelessWidget {
   }
 }
 
-const _videoExts = {'mp4', 'mov', 'mkv', 'avi', 'wmv', 'm4v', 'webm', '3gp'};
-bool _isVideo(String path) {
-  final dot = path.lastIndexOf('.');
-  return dot >= 0 && _videoExts.contains(path.substring(dot + 1).toLowerCase());
+/// Progress of each folder and drive: files found, files analysed, percentage.
+class _RootList extends StatelessWidget {
+  const _RootList({required this.roots, required this.scanning});
+  final List<RootProgress> roots;
+
+  /// Still walking the disks: no totals yet, only exact counts of files found.
+  final bool scanning;
+
+  @override
+  Widget build(BuildContext context) {
+    // Once the walk is over, roots with nothing of their own (all their files belong to a
+    // more specific root) have nothing to show.
+    bool show(RootProgress r) => scanning || r.files > 0;
+    final folders = [for (final r in roots) if (!r.drive && show(r)) r];
+    final drives = [for (final r in roots) if (r.drive && show(r)) r];
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      if (folders.isNotEmpty) ...[
+        const _SectionLabel('FOLDERS'),
+        for (final r in folders) _RootRow(root: r, scanning: scanning),
+      ],
+      if (drives.isNotEmpty) ...[
+        if (folders.isNotEmpty) const SizedBox(height: 10),
+        const _SectionLabel('DRIVES'),
+        for (final r in drives) _RootRow(root: r, scanning: scanning),
+      ],
+    ]);
+  }
+}
+
+class _SectionLabel extends StatelessWidget {
+  const _SectionLabel(this.text);
+  final String text;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+        padding: const EdgeInsets.only(left: 2, bottom: 6),
+        child: Text(text,
+            style: TextStyle(
+              fontSize: 11,
+              letterSpacing: 0.8,
+              fontWeight: FontWeight.w700,
+              color: Theme.of(context).colorScheme.onSurfaceVariant,
+            )),
+      );
+}
+
+class _RootRow extends StatelessWidget {
+  const _RootRow({required this.root, required this.scanning});
+  final RootProgress root;
+  final bool scanning;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+    final r = root;
+    final done = !scanning && r.analysed >= r.total;
+    final percent = (r.fraction * 100).floor();
+    final detail = scanning
+        ? '${formatCount(r.files)} ${r.files == 1 ? 'file' : 'files'} found'
+        : '${formatCount(r.analysed)} of ${formatCount(r.total)} files analysed'
+            '${r.background > 0 ? '  ·  ${formatCount(r.background)} images & videos next' : ''}';
+    return Container(
+      margin: const EdgeInsets.only(bottom: 6),
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+      decoration: BoxDecoration(
+        color: cs.surface,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: done ? _green.withValues(alpha: 0.45) : cs.outlineVariant),
+      ),
+      child: Row(children: [
+        Icon(
+          done
+              ? Icons.check_circle_rounded
+              : r.drive
+                  ? Icons.storage_rounded
+                  : Icons.folder_outlined,
+          size: 20,
+          color: done ? _green : _brand,
+        ),
+        const SizedBox(width: 10),
+        Expanded(
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Row(children: [
+              Expanded(
+                child: Tooltip(
+                  message: r.path,
+                  child: Text(r.label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: tt.labelLarge?.copyWith(fontWeight: FontWeight.w700)),
+                ),
+              ),
+              if (!scanning)
+                Text('$percent%',
+                    style: tt.labelLarge?.copyWith(
+                      fontWeight: FontWeight.w800,
+                      color: done ? _green : _brand,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    )),
+            ]),
+            const SizedBox(height: 6),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(3),
+              child: LinearProgressIndicator(
+                value: scanning ? null : r.fraction,
+                minHeight: 5,
+                backgroundColor: cs.surfaceContainerHigh,
+                color: done ? _green : _brand,
+              ),
+            ),
+            const SizedBox(height: 5),
+            Text(detail,
+                maxLines: 2,
+                style: tt.labelSmall?.copyWith(
+                  color: cs.onSurfaceVariant,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                )),
+          ]),
+        ),
+      ]),
+    );
+  }
 }
 
 /// Gradient progress ring.
 class _Ring extends StatelessWidget {
-  const _Ring({required this.value, required this.child});
+  const _Ring({required this.value, required this.child, this.spin});
   final double value;
   final Widget child;
+
+  /// Angle of a spinning arc shown instead of progress (no total known yet).
+  final double? spin;
 
   @override
   Widget build(BuildContext context) {
@@ -212,7 +345,7 @@ class _Ring extends StatelessWidget {
         tween: Tween(end: value),
         duration: const Duration(milliseconds: 200),
         builder: (_, v, __) => CustomPaint(
-          painter: _RingPainter(v, Theme.of(context).colorScheme.surfaceContainerHigh),
+          painter: _RingPainter(v, Theme.of(context).colorScheme.surfaceContainerHigh, spin: spin),
           child: Center(child: child),
         ),
       ),
@@ -221,9 +354,10 @@ class _Ring extends StatelessWidget {
 }
 
 class _RingPainter extends CustomPainter {
-  _RingPainter(this.value, this.track);
+  _RingPainter(this.value, this.track, {this.spin});
   final double value;
   final Color track;
+  final double? spin;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -248,6 +382,21 @@ class _RingPainter extends CustomPainter {
         ..strokeWidth = stroke
         ..color = track,
     );
+    final spin = this.spin;
+    if (spin != null) {
+      canvas.drawArc(
+        arcRect,
+        spin,
+        math.pi * 0.5,
+        false,
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = stroke
+          ..strokeCap = StrokeCap.round
+          ..color = _brand,
+      );
+      return;
+    }
     if (value <= 0) return;
     final sweep = math.pi * 2 * value;
     canvas.drawArc(
@@ -274,7 +423,7 @@ class _RingPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(_RingPainter old) => old.value != value || old.track != track;
+  bool shouldRepaint(_RingPainter old) => old.value != value || old.track != track || old.spin != spin;
 }
 
 /// "Find files → Read contents → Ready" tracker.
@@ -284,7 +433,7 @@ class _Steps extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    const labels = ['Find files', 'Read contents', 'Ready'];
+    const labels = ['Scan', 'Read documents', 'Ready'];
     final children = <Widget>[];
     for (var i = 0; i < labels.length; i++) {
       if (i > 0) {
@@ -442,8 +591,9 @@ class _CurrentFile extends StatelessWidget {
 
 /// Everything is read: shows the summary briefly, then opens Search by itself.
 class _DoneBody extends StatefulWidget {
-  const _DoneBody({required this.summary, required this.onContinue, this.previous});
+  const _DoneBody({required this.summary, required this.onContinue, this.roots = const [], this.previous});
   final IndexSummary summary;
+  final List<RootProgress> roots;
   final TimingSnapshot? previous;
   final VoidCallback onContinue;
 
@@ -486,7 +636,6 @@ class _DoneBodyState extends State<_DoneBody> {
     final previous = widget.previous;
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
-    final secs = (summary.elapsed.inMilliseconds / 1000).toStringAsFixed(1);
     return Column(
       key: const ValueKey('done'),
       mainAxisSize: MainAxisSize.min,
@@ -514,11 +663,13 @@ class _DoneBodyState extends State<_DoneBody> {
         const SizedBox(height: 20),
         Text('Ready to search', style: tt.headlineSmall?.copyWith(fontWeight: FontWeight.w800, letterSpacing: -0.4)),
         const SizedBox(height: 6),
-        Text('Documents and images read in $secs seconds', style: tt.bodyMedium?.copyWith(color: cs.onSurfaceVariant)),
+        Text('Every folder and drive analysed in ${formatSeconds(summary.elapsed)}',
+            textAlign: TextAlign.center, style: tt.bodyMedium?.copyWith(color: cs.onSurfaceVariant)),
         if (summary.deferred + summary.remaining > 0) ...[
           const SizedBox(height: 4),
           Text(
-            '${formatCount(summary.deferred + summary.remaining)} more ${summary.deferred + summary.remaining == 1 ? 'file is' : 'files are'} read next, in the background',
+            '${formatCount(summary.deferred + summary.remaining)} images & videos are read next, in the background',
+            textAlign: TextAlign.center,
             style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
           ),
         ],
@@ -534,11 +685,15 @@ class _DoneBodyState extends State<_DoneBody> {
           childAspectRatio: 2.3,
           children: [
             _SummaryTile(Icons.search_rounded, formatCount(summary.found), 'Files searchable'),
-            _SummaryTile(Icons.menu_book_outlined, formatCount(summary.analysed), 'Read inside'),
+            _SummaryTile(Icons.menu_book_outlined, formatCount(summary.analysed), 'Documents read'),
             _SummaryTile(Icons.speed_rounded, summary.filesPerSecond.toStringAsFixed(0), 'Files per second'),
             _SummaryTile(Icons.timer_outlined, formatSeconds(summary.elapsed), 'Indexing time'),
           ],
         ),
+        if (widget.roots.isNotEmpty) ...[
+          const SizedBox(height: 16),
+          _RootList(roots: widget.roots, scanning: false),
+        ],
         const SizedBox(height: 12),
         _TimerCard(indexTime: summary.elapsed, previous: previous),
         const SizedBox(height: 24),
