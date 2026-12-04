@@ -10,6 +10,7 @@ import 'core/constants.dart';
 import 'core/file_types.dart';
 import 'core/indexed_file.dart';
 import 'services/index_store.dart';
+import 'services/build_reset.dart';
 import 'services/file_scan.dart';
 import 'services/folder_watcher.dart';
 import 'services/indexer.dart';
@@ -122,6 +123,8 @@ class AppController extends ChangeNotifier {
 
   Future<void> init() async {
     unawaited(recent.load()); // tiny file, read alongside the index – never waited for
+    // A newly installed build starts from the start screen, with nothing from the last one.
+    await clearCacheForNewBuild();
     await store.load();
     _upgradeOcr();
     _requeueSniffable();

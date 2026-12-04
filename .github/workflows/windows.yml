@@ -25,7 +25,9 @@ jobs:
       - name: flutter build windows --release
         shell: pwsh
         run: |
-          flutter build windows --release 2>&1 | Tee-Object -FilePath build.log
+          # Each build gets its own stamp: on first launch it clears the previous build's
+          # cache and opens on the start screen (lib/services/build_reset.dart).
+          flutter build windows --release --dart-define=APP_BUILD=${{ github.run_number }}-${{ github.sha }} 2>&1 | Tee-Object -FilePath build.log
           if ($LASTEXITCODE -ne 0) {
             # Surface compiler errors as annotations (readable without signing in).
             $lines = Select-String -Path build.log -Pattern ': (fatal )?error |error C\d|error LNK|warning C\d' |
