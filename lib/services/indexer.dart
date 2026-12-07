@@ -354,12 +354,18 @@ class Indexer {
     void bump(Map<String, int> m, String ext, [int n = 1]) => m[ext] = (m[ext] ?? 0) + n;
     // Position of each type in the reading order, once the queues are built.
     final typeRank = <String, int>{};
+    // When each type was first found: while scanning, new types are added at the end and
+    // the others keep their place.
+    final typeSeen = <String, int>{};
     bool leftForBackground(IndexedFile f) =>
         deferred.contains(f) || (!images && f.needsOcr) || (!readVideos && f.needsVideo);
     void countFile(int i, IndexedFile f) {
       rFiles[i]++;
       final typed = f.status != IndexStatus.nameOnly;
-      if (typed) bump(tFiles, f.ext);
+      if (typed) {
+        bump(tFiles, f.ext);
+        typeSeen.putIfAbsent(f.ext, () => typeSeen.length);
+      }
       if (!f.isPending) {
         rDone[i]++;
         if (typed) bump(tDone, f.ext);
@@ -407,11 +413,11 @@ class Indexer {
               background: tBackground[e.key] ?? 0,
             ),
       ];
-      // Types with nothing to read this run first (most files first), then the rest in
-      // reading order.
+      // Types with nothing to read this run first (in the order they were found), then
+      // the rest in reading order. Tiles never swap places as counts grow.
       out.sort((a, b) {
         final ra = typeRank[a.ext], rb = typeRank[b.ext];
-        if (ra == null && rb == null) return b.files.compareTo(a.files);
+        if (ra == null && rb == null) return (typeSeen[a.ext] ?? 0).compareTo(typeSeen[b.ext] ?? 0);
         if (ra == null) return -1;
         if (rb == null) return 1;
         return ra.compareTo(rb);

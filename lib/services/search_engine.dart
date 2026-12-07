@@ -212,7 +212,7 @@ class SearchEngine {
   }
 
   /// What the search box uses. Checks EVERY candidate file (no time limit, nothing skipped)
-  /// but works in ~8 ms slices so typing and scrolling stay smooth. [onPartial] receives
+  /// but works in ~4 ms slices so typing and scrolling stay smooth. [onPartial] receives
   /// results as they are found; returns null if [cancelled] turned true (a newer query).
   Future<SearchResult?> findAsync(
     String query, {
@@ -227,7 +227,7 @@ class SearchEngine {
     final run = _begin(query, kinds, under, ext, exts, limit);
     if (run == null) return SearchResult.empty;
     final sinceEmit = Stopwatch()..start();
-    while (!run.step(const Duration(milliseconds: 8))) {
+    while (!run.step(const Duration(milliseconds: 4))) {
       if (onPartial != null && sinceEmit.elapsedMilliseconds > 150) {
         onPartial(run.result(partial: true)); // first screenful only – snippets cost time
         sinceEmit.reset();
@@ -506,6 +506,8 @@ class _Run {
           if (labelWords(l.id).any(objKeys.contains)) l,
       ];
 
+  late final bool _namesOnly = query.trim().length < 2;
+
   bool _inScope(IndexedFile f) =>
       (exts == null || exts!.contains(f.ext)) && (under == null || p.isWithin(under!, f.path));
   bool _nameHas(IndexedFile f) => single != null ? f.nameLower.contains(single!) : re.hasMatch(f.name);
@@ -522,7 +524,9 @@ class _Run {
       final f = docs[id];
       if (f != null && _inScope(f) && _nameHas(f)) {
         seen.add(id);
-        final inContent = f.content.isNotEmpty && re.hasMatch(f.content);
+        // One typed character searches names only – reading the text of the 100 000+
+        // files whose names have it would be wasted work.
+        final inContent = !_namesOnly && f.content.isNotEmpty && re.hasMatch(f.content);
         final objs = objCand.contains(id) ? _matchedLabels(f) : const <ImageLabel>[];
         _add(_Found(f, SearchEngine._score(f, true, inContent, re, qLower, now) + _objScore(objs), true, inContent,
             objects: objs));
@@ -534,7 +538,7 @@ class _Run {
 
     // One typed character: file names only. Nearly every file's text has it, so
     // checking them all would be slow and the list useless.
-    if (query.trim().length < 2 && !_built) {
+    if (_namesOnly && !_built) {
       _built = true;
       _toCheck = const [];
     }
@@ -633,7 +637,10 @@ class _Run {
     // typing and the list stutter.
     final top = <_Found>[];
     var total = 0;
-    for (final h in found) {
+    // While still searching, the first screenful is picked from the first 20 000 matches
+    // – a preview, cheap to refresh several times a second. The final list uses all.
+    final pool = partial && found.length > 20000 ? found.take(20000) : found;
+    for (final h in pool) {
       if (kinds != null && !kinds!.contains(h.f.kind)) continue;
       if (ext != null && h.f.ext != ext) continue;
       total++;
@@ -672,6 +679,7 @@ class _Run {
           objects: h.objects,
         ),
     ];
+    if (pool != found) total = found.length; // the preview's count: every match so far
     return SearchResult(hits, total, sw.elapsed,
         kindCounts: Map.of(_kindCounts), extCounts: Map.of(_extCounts), more: partial);
   }

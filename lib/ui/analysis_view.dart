@@ -266,16 +266,16 @@ class _Split extends StatelessWidget {
 }
 
 /// Where a file type stands in this run.
-enum _TypeState { ready, reading, waiting, later }
+enum _TypeState { found, ready, reading, waiting, later }
 
-_TypeState _stateOf(TypeProgress t) {
+_TypeState _stateOf(TypeProgress t, {bool scanning = false}) {
+  if (scanning) return _TypeState.found; // no totals yet: just how many files so far
   if (t.total == 0) return _TypeState.later; // videos: read by the background run
   if (t.ready) return _TypeState.ready;
   return t.analysed > 0 ? _TypeState.reading : _TypeState.waiting;
 }
 
-/// While the disks are walked: one calm summary – files and types found so far – and a
-/// single thin bar. The type grid follows once reading starts, so nothing jumps around.
+/// Before the first file is found: a calm empty state with the counts so far.
 class _ScanSummary extends StatelessWidget {
   const _ScanSummary({required this.types});
   final List<TypeProgress> types;
@@ -304,11 +304,6 @@ class _ScanSummary extends StatelessWidget {
             const SizedBox(width: 10),
             _Figure(value: types.length, label: 'file types'),
           ]),
-          const SizedBox(height: 20),
-          ClipRRect(
-            borderRadius: BorderRadius.circular(2),
-            child: LinearProgressIndicator(minHeight: 3, backgroundColor: cs.surfaceContainerHigh, color: _brand),
-          ),
         ]),
       ),
     );
@@ -352,11 +347,13 @@ class _TypePanel extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (scanning) return _ScanSummary(types: types);
+    if (types.isEmpty) return _ScanSummary(types: types);
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
     final ready = types.where((t) => t.ready).length;
-    final done = fraction >= 1;
+    final done = !scanning && fraction >= 1;
+    final files = types.fold(0, (n, t) => n + t.files);
+    final plural = types.length == 1 ? 'type' : 'types';
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       Row(crossAxisAlignment: CrossAxisAlignment.end, children: [
         Expanded(
@@ -364,13 +361,15 @@ class _TypePanel extends StatelessWidget {
             Text('File types', style: tt.titleLarge?.copyWith(fontWeight: FontWeight.w700, letterSpacing: -0.3)),
             const SizedBox(height: 2),
             Text(
-              '$ready of ${types.length} ${types.length == 1 ? 'type' : 'types'} ready to search',
+              scanning
+                  ? '${types.length} $plural · ${formatCount(files)} files found so far'
+                  : '$ready of ${types.length} $plural ready to search',
               style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
             ),
           ]),
         ),
         Text(
-          '${(fraction * 100).floor()}%',
+          scanning ? 'Scanning' : '${(fraction * 100).floor()}%',
           style: tt.titleLarge?.copyWith(
             fontWeight: FontWeight.w800,
             color: done ? _green : _brand,
@@ -379,7 +378,8 @@ class _TypePanel extends StatelessWidget {
         ),
       ]),
       const SizedBox(height: 10),
-      _Bar(value: fraction, color: done ? _green : _brand, height: 6),
+      // While scanning there is no total yet: an empty track, not a bar that runs forever.
+      _Bar(value: scanning ? 0 : fraction, color: done ? _green : _brand, height: 6),
       const SizedBox(height: 18),
       Expanded(
         child: GridView.builder(
@@ -391,7 +391,7 @@ class _TypePanel extends StatelessWidget {
             crossAxisSpacing: 8,
           ),
           itemCount: types.length,
-          itemBuilder: (_, i) => _TypeRow(type: types[i], compact: true),
+          itemBuilder: (_, i) => _TypeRow(type: types[i], scanning: scanning, compact: true),
         ),
       ),
     ]);
@@ -408,10 +408,10 @@ class _TypeList extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (scanning) return _ScanSummary(types: types);
+    if (types.isEmpty) return _ScanSummary(types: types);
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-      const _SectionLabel('FILE TYPES'),
-      for (final t in types) _TypeRow(type: t),
+      _SectionLabel(scanning ? 'FILE TYPES FOUND' : 'FILE TYPES'),
+      for (final t in types) _TypeRow(type: t, scanning: scanning),
     ]);
   }
 }
@@ -461,8 +461,9 @@ class _Bar extends StatelessWidget {
 
 /// One file type: ✓ Ready to search · a bar while it is being read · dimmed while waiting.
 class _TypeRow extends StatelessWidget {
-  const _TypeRow({required this.type, this.compact = false});
+  const _TypeRow({required this.type, this.scanning = false, this.compact = false});
   final TypeProgress type;
+  final bool scanning;
 
   /// A grid tile: no outer margin.
   final bool compact;
@@ -473,9 +474,10 @@ class _TypeRow extends StatelessWidget {
     final tt = Theme.of(context).textTheme;
     final t = type;
     final kind = kindForExt(t.ext);
-    final state = _stateOf(t);
+    final state = _stateOf(t, scanning: scanning);
     final files = '${formatCount(t.files)} ${t.files == 1 ? 'file' : 'files'}';
     final (String detail, Color detailColor) = switch (state) {
+      _TypeState.found => ('$files found', cs.onSurfaceVariant),
       _TypeState.ready => ('$files · ready to search', _green),
       _TypeState.reading => ('${formatCount(t.analysed)} of ${formatCount(t.total)} analysed', _brand),
       _TypeState.waiting => ('$files · waiting', cs.onSurfaceVariant),
@@ -714,13 +716,14 @@ class _StepDot extends StatelessWidget {
       1 => Container(
           width: 26,
           height: 26,
-          padding: const EdgeInsets.all(6),
+          padding: const EdgeInsets.all(7),
           decoration: BoxDecoration(
             shape: BoxShape.circle,
             color: _brand.withValues(alpha: 0.12),
             border: Border.all(color: _brand, width: 1.5),
           ),
-          child: const CircularProgressIndicator(strokeWidth: 2, color: _brand),
+          // A still dot, not a spinner: the screen has enough moving already.
+          child: Container(decoration: const BoxDecoration(color: _brand, shape: BoxShape.circle)),
         ),
       _ => Container(
           width: 26,
