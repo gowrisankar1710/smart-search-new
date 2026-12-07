@@ -447,7 +447,20 @@ class _Candidates {
 class _Run {
   _Run(this.e, this.re, this.single, this.query, this.toks, this.candidates, this.kinds, this.under, this.ext, this.exts, this.limit,
       {required this.objCand, required this.objKeys})
-      : qLower = toks.isEmpty ? query.toLowerCase() : toks.join(' ').toLowerCase();
+      : qLower = toks.isEmpty ? query.toLowerCase() : toks.join(' ').toLowerCase(),
+        typedExt = _typedExt(query);
+
+  /// The query names a file extension – "pdf", ".pdf" or "*.pdf": files of that type are
+  /// listed first, then everything else that matches. Null for any other query.
+  final String? typedExt;
+
+  static final _extPattern = RegExp(r'^[a-z0-9_+-]{1,15}$');
+  static String? _typedExt(String query) {
+    var q = query.trim().toLowerCase();
+    if (q.startsWith('*')) q = q.substring(1);
+    if (q.startsWith('.')) q = q.substring(1);
+    return _extPattern.hasMatch(q) ? q : null;
+  }
 
   final SearchEngine e;
   final RegExp re;
@@ -582,8 +595,14 @@ class _Run {
       for (final h in found)
         if ((kinds == null || kinds!.contains(h.f.kind)) && (ext == null || h.f.ext == ext)) h,
     ];
-    // Images first, then videos, then documents, then the rest; best matches first in each group.
+    // A typed extension ("pdf", ".pdf"): files of that type first. Then images, videos,
+    // documents and the rest; best matches first in each group.
+    final te = typedExt;
     shown.sort((a, b) {
+      if (te != null) {
+        final ea = a.f.ext == te, eb = b.f.ext == te;
+        if (ea != eb) return ea ? -1 : 1;
+      }
       final g = a.group.compareTo(b.group);
       return g != 0 ? g : b.score.compareTo(a.score);
     });

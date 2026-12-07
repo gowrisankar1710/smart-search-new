@@ -190,11 +190,23 @@ class _HomeScreenState extends State<HomeScreen> {
   /// The search box says what can be searched, in one short line: the file types marked
   /// ✓ (fully analysed), counted – not named one by one. The count rises as types finish.
   String _hint() {
-    final ready = c.fileTypes().where((t) => t.ready).length;
+    final ready = c.searchableTypes.length;
     if (ready == 0) return 'Analysing your files – search opens up type by type';
     return ready == 1
         ? 'Search the file type marked ✓ – names and the text inside'
         : 'Search the $ready file types marked ✓ – names and the text inside';
+  }
+
+  // The type lists are built again only when the types change – not on every keystroke
+  // or result update: the same widget object lets Flutter skip them.
+  List<TypeCount>? _typesShown;
+  late Widget _panelTypes, _typeChips;
+  void _syncTypeWidgets() {
+    final types = c.fileTypes();
+    if (identical(types, _typesShown)) return;
+    _typesShown = types;
+    _panelTypes = _PanelTypes(types: types);
+    _typeChips = _TypeChipRow(types: types);
   }
 
   SearchHit? get _selectedHit {
@@ -212,6 +224,7 @@ class _HomeScreenState extends State<HomeScreen> {
         child: ListenableBuilder(
           listenable: c,
           builder: (context, _) => LayoutBuilder(builder: (context, box) {
+            _syncTypeWidgets();
             final showSidebar = box.maxWidth >= 760;
             final showDetails = box.maxWidth >= 1100;
             final hasQuery = _query.text.trim().isNotEmpty;
@@ -232,7 +245,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   child: DetailPanel(
                     hit: _selectedHit,
                     controller: c,
-                    types: _PanelTypes(controller: c, counts: hasQuery ? _result.extCounts : null),
+                    types: _panelTypes,
                   ),
                 ),
             ]);
@@ -269,7 +282,7 @@ class _HomeScreenState extends State<HomeScreen> {
             CategoryLine(controller: c),
             if (!showSidebar && hasQuery) ...[
               const SizedBox(height: 12),
-              _TypeChipRow(controller: c, counts: _result.extCounts),
+              _typeChips,
             ],
             if (hasQuery) _ResultSummary(result: _result, query: _query.text.trim(), searching: _searching),
             Expanded(
@@ -760,18 +773,13 @@ class _TypeRow extends StatelessWidget {
 /// Right-hand panel (where the tips were): every file type found on this computer, ✓ when
 /// fully analysed and searchable, dimmed while still being analysed. A plain list.
 class _PanelTypes extends StatelessWidget {
-  const _PanelTypes({required this.controller, required this.counts});
-  final AppController controller;
-
-  /// Matches per type while a search is open; otherwise files per type.
-  final Map<String, int>? counts;
+  const _PanelTypes({required this.types});
+  final List<TypeCount> types;
 
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
-    final types = controller.fileTypes();
-    final counts = this.counts;
     if (types.isEmpty) {
       return Text('Finding files in every folder and drive…',
           style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant));
@@ -783,20 +791,18 @@ class _PanelTypes extends StatelessWidget {
         child: Text('$ready of ${types.length} fully analysed',
             style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant)),
       ),
-      for (final t in types) _TypeRow(type: t, count: counts == null ? t.total : (counts[t.ext] ?? 0)),
+      for (final t in types) _TypeRow(type: t, count: t.total),
     ]);
   }
 }
 
 /// Narrow windows (no right panel), while searching: the file types in one scrolling row.
 class _TypeChipRow extends StatelessWidget {
-  const _TypeChipRow({required this.controller, required this.counts});
-  final AppController controller;
-  final Map<String, int> counts;
+  const _TypeChipRow({required this.types});
+  final List<TypeCount> types;
 
   @override
   Widget build(BuildContext context) {
-    final types = controller.fileTypes();
     return SizedBox(
       height: 36,
       child: ListView.separated(
@@ -804,7 +810,7 @@ class _TypeChipRow extends StatelessWidget {
         scrollDirection: Axis.horizontal,
         itemCount: types.length,
         separatorBuilder: (_, __) => const SizedBox(width: 6),
-        itemBuilder: (_, i) => _TypeRow(type: types[i], count: counts[types[i].ext] ?? 0, compact: true),
+        itemBuilder: (_, i) => _TypeRow(type: types[i], count: types[i].total, compact: true),
       ),
     );
   }

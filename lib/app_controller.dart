@@ -149,6 +149,7 @@ class AppController extends ChangeNotifier {
       store.files.values,
       onNamesReady: () {
         ready = true;
+        _startTypeCounts();
         notifyListeners();
       },
       onContent: (done, total) {
@@ -174,6 +175,7 @@ class AppController extends ChangeNotifier {
     _lastAutoScan = DateTime.now().subtract(every).add(kFirstRescanDelay);
     _autoScanTimer ??=
         Timer.periodic(const Duration(seconds: 3), (_) => _autoScan());
+    _startTypeCounts();
   }
 
   /// When the OCR engine improves, queue every image to be read again.
@@ -280,7 +282,7 @@ class AppController extends ChangeNotifier {
 
   void _onProgress(IndexProgress pr) {
     backgroundProgress = pr.phase == IndexPhase.done ? null : pr;
-    _checkTypes(force: pr.phase == IndexPhase.done);
+    if (pr.phase == IndexPhase.done) _typesStale = true;
     if (_fresh.isNotEmpty) {
       final read = _fresh.where((f) => !f.isPending).toList();
       if (read.isNotEmpty) {
@@ -597,7 +599,7 @@ class AppController extends ChangeNotifier {
           if (pr.phase == IndexPhase.analysing || pr.phase == IndexPhase.done) {
             if (!seeded) {
               seeded = true;
-              _checkTypes(force: true); // every type waiting, before any is read
+              _seedTypes(); // every type waiting, before any is read
             }
             _onProgress(pr);
           }
@@ -610,7 +612,7 @@ class AppController extends ChangeNotifier {
       _analysing = false;
     }
     backgroundProgress = null;
-    _checkTypes(force: true);
+    unawaited(_countTypes());
     if (only == null && summary.scanComplete) {
       // Every root was just walked: the next walk is the usual periodic one.
       _fullScanDone = true;
@@ -640,7 +642,6 @@ class AppController extends ChangeNotifier {
   /// Types fully analysed in this analysis, in the order they were done.
   final List<String> readyTypes = [];
   final _typeReady = StreamController<TypeReady>.broadcast();
-  DateTime _typesCheckedAt = DateTime(2000);
 
   /// Fires each time a file type is fully analysed while an analysis (and the background
   /// reading after it) is going on. The first one opens Search on that type.
@@ -655,66 +656,120 @@ class AppController extends ChangeNotifier {
       return t != 0 ? t : a.compareTo(b);
     });
 
-  void _checkTypes({bool force = false}) {
+  /// Every type with files waiting, at the moment an analysis starts reading – so even
+  /// a type read in a blink is announced. One pass, while the Analysis screen shows.
+  void _seedTypes() {
     if (!_typeSession) return;
-    final now = DateTime.now();
-    if (!force && now.difference(_typesCheckedAt) < const Duration(milliseconds: 700)) return;
-    _typesCheckedAt = now;
-    final left = <String>{};
     for (final f in store.files.values) {
-      if (f.isPending) left.add(f.ext);
+      if (f.isPending) _typesLeft.add(f.ext);
     }
+    if (!store.backgroundEnabled) _typesLeft.removeWhere((e) => kindForExt(e) == FileKind.video);
+  }
+
+  /// Announces the types of this analysis that have no file waiting any more ([left]:
+  /// types with files still waiting, from the last count).
+  void _announceTypes(Set<String> left) {
+    if (!_typeSession) return;
     // Videos wait for background reading; with it off they never finish – not announced.
-    if (!store.backgroundEnabled) left.removeWhere((e) => kindForExt(e) == FileKind.video);
-    _typesLeft.addAll(left);
+    if (!store.backgroundEnabled) _typesLeft.removeWhere((e) => kindForExt(e) == FileKind.video);
     final done = _ordered(_typesLeft.where((e) => !left.contains(e)));
     _typesLeft.removeAll(done);
-    if (!store.backgroundEnabled) _typesLeft.removeWhere((e) => kindForExt(e) == FileKind.video);
     for (final e in done) {
       readyTypes.add(e);
       _typeReady.add(TypeReady(e, typesInProgress));
     }
     if (_typesLeft.isEmpty && !_analysing) _typeSession = false;
-    if (done.isNotEmpty) {
-      _types = null;
-      notifyListeners();
-    }
   }
 
-  (DateTime, List<TypeCount>)? _types;
+  List<TypeCount> _typeList = const [];
+  Set<String> _searchable = const {};
 
   /// Types that have been fully analysed. A type stays ready when a new file of it
   /// appears later: the rest of it remains searchable while that one file is read.
   final Set<String> _everReady = {};
 
+  Timer? _typesTimer;
+  bool _typesBusy = false;
+  bool _typesStale = true;
+  int _typesRevision = -1;
+
   /// Every file type found on this computer (only those that exist): fully analysed ones
   /// first, each group in A–Z order (".pdf" before ".txt"; no extension last).
   /// Files known by name only (archives, music…) count too: nothing in them to analyse.
-  List<TypeCount> fileTypes() {
-    final now = DateTime.now();
-    if (_types != null && now.difference(_types!.$1) < const Duration(milliseconds: 700)) return _types!.$2;
-    final by = <String, TypeCount>{};
-    for (final f in store.files.values) {
-      final t = by.putIfAbsent(f.ext, () => TypeCount(f.ext));
-      t.total++;
-      if (f.isPending) t.left++;
-    }
-    for (final t in by.values) {
-      if (t.left == 0) _everReady.add(t.ext);
-      t.ready = _everReady.contains(t.ext);
-    }
-    final out = by.values.toList()
-      ..sort((a, b) {
-        if (a.ready != b.ready) return a.ready ? -1 : 1;
-        if (a.ext.isEmpty != b.ext.isEmpty) return a.ext.isEmpty ? 1 : -1;
-        return a.ext.compareTo(b.ext);
-      });
-    _types = (now, out);
-    return out;
-  }
+  /// The last count – never counted here, so building the screen stays cheap while
+  /// typing. A new list (not the same object) only when something in it changed.
+  List<TypeCount> fileTypes() => _typeList;
 
   /// The file types that can be searched: fully analysed ones.
-  Set<String> get searchableTypes => {for (final t in fileTypes()) if (t.ready) t.ext};
+  Set<String> get searchableTypes => _searchable;
+
+  /// Recounts the types about once a second while files are being read or changed.
+  void _startTypeCounts() {
+    _typesTimer ??= Timer.periodic(const Duration(seconds: 1), (_) {
+      if (!ready) return;
+      if (_typesStale || indexer.isRunning || revision != _typesRevision) unawaited(_countTypes());
+    });
+  }
+
+  /// Counts files per type over the whole index in slices of a few milliseconds between
+  /// frames: with hundreds of thousands of files one pass takes tens of milliseconds,
+  /// which made typing and the result list stutter when done in one go.
+  Future<void> _countTypes() async {
+    if (_typesBusy) {
+      _typesStale = true;
+      return;
+    }
+    _typesBusy = true;
+    _typesStale = false;
+    _typesRevision = revision;
+    try {
+      final files = store.files.values.toList(growable: false);
+      final by = <String, TypeCount>{};
+      var i = 0;
+      final slice = Stopwatch();
+      while (i < files.length) {
+        slice
+          ..reset()
+          ..start();
+        while (i < files.length) {
+          final f = files[i++];
+          final t = by[f.ext] ??= TypeCount(f.ext);
+          t.total++;
+          if (f.isPending) t.left++;
+          if ((i & 511) == 0 && slice.elapsedMicroseconds > 3000) break;
+        }
+        if (i < files.length) await Future<void>.delayed(Duration.zero);
+      }
+      for (final t in by.values) {
+        if (t.left == 0) _everReady.add(t.ext);
+        t.ready = _everReady.contains(t.ext);
+      }
+      final out = by.values.toList()
+        ..sort((a, b) {
+          if (a.ready != b.ready) return a.ready ? -1 : 1;
+          if (a.ext.isEmpty != b.ext.isEmpty) return a.ext.isEmpty ? 1 : -1;
+          return a.ext.compareTo(b.ext);
+        });
+      final changed = !_sameTypes(_typeList, out);
+      if (changed) {
+        _typeList = out;
+        _searchable = {for (final t in out) if (t.ready) t.ext};
+      }
+      _announceTypes({for (final t in out) if (t.left > 0) t.ext});
+      if (changed) notifyListeners();
+    } finally {
+      _typesBusy = false;
+    }
+  }
+
+  static bool _sameTypes(List<TypeCount> a, List<TypeCount> b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      final x = a[i], y = b[i];
+      if (x.ext != y.ext || x.total != y.total || x.left != y.left || x.ready != y.ready) return false;
+    }
+    return true;
+  }
 
   // ------------------------------------------------------------------ search timing
 
@@ -896,6 +951,7 @@ class AppController extends ChangeNotifier {
   @override
   void dispose() {
     _autoScanTimer?.cancel();
+    _typesTimer?.cancel();
     _saveSoon?.cancel();
     unawaited(_typeReady.close());
     watcher.stop();

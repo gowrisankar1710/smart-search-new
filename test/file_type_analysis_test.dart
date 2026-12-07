@@ -107,6 +107,21 @@ void main() {
     }
   });
 
+  test('typing an extension lists files of that type first, then related matches', () {
+    final engine = SearchEngine();
+    final now = DateTime.now().millisecondsSinceEpoch;
+    // A newer picture and document mention "pdf"; the PDFs are older.
+    engine.upsert(IndexedFile(path: '/d/pdf_export.png', size: 1, modifiedMs: now));
+    engine.upsert(IndexedFile(path: '/d/how to make a pdf.docx', size: 1, modifiedMs: now));
+    engine.upsert(IndexedFile(path: '/d/invoice.pdf', size: 1, modifiedMs: 0));
+    engine.upsert(IndexedFile(path: '/d/report.pdf', size: 1, modifiedMs: 0));
+    for (final q in ['pdf', '.pdf', '*.PDF']) {
+      final exts = engine.find(q).hits.map((h) => h.file.ext).toList();
+      expect(exts.take(2), ['pdf', 'pdf'], reason: q);
+      expect(exts.skip(2).toSet(), {'png', 'docx'}, reason: q);
+    }
+  });
+
   test('search can be limited to one file type', () {
     final engine = SearchEngine();
     for (final path in ['/d/plan.txt', '/d/plan.md', '/d/plan.pdf']) {
