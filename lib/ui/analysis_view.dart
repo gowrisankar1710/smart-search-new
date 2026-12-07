@@ -154,7 +154,7 @@ class _RunningBody extends StatelessWidget {
       Flexible(
         child: Text(
           footnote ??
-              'Search opens as soon as the first file type is fully analysed. The other types go on in the background, and you are told as each one is ready.',
+              'Search opens as soon as the first file type is fully analysed. The others carry on in the background and get a ✓ when ready.',
           textAlign: TextAlign.center,
           style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
         ),
@@ -171,9 +171,8 @@ class _RunningBody extends StatelessWidget {
       footer: note,
       left: [
         _Ring(
+          // While scanning there is no total yet: an empty ring with the exact count.
           value: frac,
-          // While scanning there is no total yet: a spinning arc, and the exact count.
-          spin: reading ? null : elapsed.inMilliseconds / 1000 * math.pi * 1.6,
           child: Column(mainAxisSize: MainAxisSize.min, children: [
             Text(
               reading ? '${(frac * 100).floor()}%' : formatCount(p?.scanned ?? 0),
@@ -215,7 +214,7 @@ class _RunningBody extends StatelessWidget {
           ),
         ]),
         const SizedBox(height: 16),
-        _CurrentFile(path: p?.current),
+        _CurrentType(types: types, scanning: !reading, scanned: p?.scanned ?? 0),
       ],
     );
   }
@@ -266,7 +265,85 @@ class _Split extends StatelessWidget {
   }
 }
 
+/// Where a file type stands in this run.
+enum _TypeState { ready, reading, waiting, later }
+
+_TypeState _stateOf(TypeProgress t) {
+  if (t.total == 0) return _TypeState.later; // videos: read by the background run
+  if (t.ready) return _TypeState.ready;
+  return t.analysed > 0 ? _TypeState.reading : _TypeState.waiting;
+}
+
+/// While the disks are walked: one calm summary – files and types found so far – and a
+/// single thin bar. The type grid follows once reading starts, so nothing jumps around.
+class _ScanSummary extends StatelessWidget {
+  const _ScanSummary({required this.types});
+  final List<TypeProgress> types;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+    final files = types.fold(0, (n, t) => n + t.files);
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 420),
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          Icon(Icons.travel_explore_rounded, size: 40, color: _brand.withValues(alpha: 0.8)),
+          const SizedBox(height: 14),
+          Text('Finding your files', style: tt.titleLarge?.copyWith(fontWeight: FontWeight.w700)),
+          const SizedBox(height: 6),
+          Text(
+            'Looking in Desktop, Documents, Downloads and every other folder and drive.',
+            textAlign: TextAlign.center,
+            style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+          ),
+          const SizedBox(height: 20),
+          Row(children: [
+            _Figure(value: files, label: 'files found'),
+            const SizedBox(width: 10),
+            _Figure(value: types.length, label: 'file types'),
+          ]),
+          const SizedBox(height: 20),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(2),
+            child: LinearProgressIndicator(minHeight: 3, backgroundColor: cs.surfaceContainerHigh, color: _brand),
+          ),
+        ]),
+      ),
+    );
+  }
+}
+
+class _Figure extends StatelessWidget {
+  const _Figure({required this.value, required this.label});
+  final int value;
+  final String label;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+    return Expanded(
+      child: Container(
+        padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 14),
+        decoration: BoxDecoration(
+          color: cs.surfaceContainerLow,
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: Column(children: [
+          Text(formatCount(value),
+              style: tt.titleLarge?.copyWith(fontWeight: FontWeight.w800, fontFeatures: const [FontFeature.tabularFigures()])),
+          const SizedBox(height: 2),
+          Text(label, textAlign: TextAlign.center, style: tt.labelSmall?.copyWith(color: cs.onSurfaceVariant)),
+        ]),
+      ),
+    );
+  }
+}
+
 /// Wide layout: every file type (.pdf, .docx…) as a tile in a grid, under an overall bar.
+/// Tiles keep their place (reading order); only the type being read shows a bar.
 class _TypePanel extends StatelessWidget {
   const _TypePanel({required this.types, required this.scanning, required this.fraction});
   final List<TypeProgress> types;
@@ -275,10 +352,11 @@ class _TypePanel extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (scanning) return _ScanSummary(types: types);
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
     final ready = types.where((t) => t.ready).length;
-    final done = !scanning && fraction >= 1;
+    final done = fraction >= 1;
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       Row(crossAxisAlignment: CrossAxisAlignment.end, children: [
         Expanded(
@@ -286,17 +364,13 @@ class _TypePanel extends StatelessWidget {
             Text('File types', style: tt.titleLarge?.copyWith(fontWeight: FontWeight.w700, letterSpacing: -0.3)),
             const SizedBox(height: 2),
             Text(
-              types.isEmpty
-                  ? 'Looking for files on every folder and drive…'
-                  : scanning
-                      ? '${types.length} ${types.length == 1 ? 'type' : 'types'} found in every folder and drive'
-                      : '$ready of ${types.length} ${types.length == 1 ? 'type' : 'types'} ready to search',
+              '$ready of ${types.length} ${types.length == 1 ? 'type' : 'types'} ready to search',
               style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
             ),
           ]),
         ),
         Text(
-          scanning ? 'Scanning…' : '${(fraction * 100).floor()}%',
+          '${(fraction * 100).floor()}%',
           style: tt.titleLarge?.copyWith(
             fontWeight: FontWeight.w800,
             color: done ? _green : _brand,
@@ -305,27 +379,19 @@ class _TypePanel extends StatelessWidget {
         ),
       ]),
       const SizedBox(height: 10),
-      ClipRRect(
-        borderRadius: BorderRadius.circular(4),
-        child: LinearProgressIndicator(
-          value: scanning ? null : fraction,
-          minHeight: 8,
-          backgroundColor: cs.surfaceContainerHigh,
-          color: done ? _green : _brand,
-        ),
-      ),
+      _Bar(value: fraction, color: done ? _green : _brand, height: 6),
       const SizedBox(height: 18),
       Expanded(
         child: GridView.builder(
           padding: EdgeInsets.zero,
           gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
             maxCrossAxisExtent: 280,
-            mainAxisExtent: 74,
-            mainAxisSpacing: 10,
-            crossAxisSpacing: 10,
+            mainAxisExtent: 72,
+            mainAxisSpacing: 8,
+            crossAxisSpacing: 8,
           ),
           itemCount: types.length,
-          itemBuilder: (_, i) => _TypeRow(type: types[i], scanning: scanning, compact: true),
+          itemBuilder: (_, i) => _TypeRow(type: types[i], compact: true),
         ),
       ),
     ]);
@@ -342,9 +408,10 @@ class _TypeList extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (scanning) return _ScanSummary(types: types);
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       const _SectionLabel('FILE TYPES'),
-      for (final t in types) _TypeRow(type: t, scanning: scanning),
+      for (final t in types) _TypeRow(type: t),
     ]);
   }
 }
@@ -366,10 +433,36 @@ class _SectionLabel extends StatelessWidget {
       );
 }
 
+/// A determinate bar that eases to its new value instead of jumping.
+class _Bar extends StatelessWidget {
+  const _Bar({required this.value, required this.color, this.height = 4});
+  final double value;
+  final Color color;
+  final double height;
+
+  @override
+  Widget build(BuildContext context) {
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(height),
+      child: TweenAnimationBuilder<double>(
+        tween: Tween(end: value),
+        duration: const Duration(milliseconds: 400),
+        curve: Curves.easeOut,
+        builder: (_, v, __) => LinearProgressIndicator(
+          value: v,
+          minHeight: height,
+          backgroundColor: Theme.of(context).colorScheme.surfaceContainerHigh,
+          color: color,
+        ),
+      ),
+    );
+  }
+}
+
+/// One file type: ✓ Ready to search · a bar while it is being read · dimmed while waiting.
 class _TypeRow extends StatelessWidget {
-  const _TypeRow({required this.type, required this.scanning, this.compact = false});
+  const _TypeRow({required this.type, this.compact = false});
   final TypeProgress type;
-  final bool scanning;
 
   /// A grid tile: no outer margin.
   final bool compact;
@@ -380,35 +473,34 @@ class _TypeRow extends StatelessWidget {
     final tt = Theme.of(context).textTheme;
     final t = type;
     final kind = kindForExt(t.ext);
-    // Videos take minutes each: the background reading after this run handles them.
-    final later = !scanning && t.total == 0 && t.background > 0;
-    final done = !scanning && t.ready;
-    final percent = (t.fraction * 100).floor();
-    final detail = scanning
-        ? '${formatCount(t.files)} ${t.files == 1 ? 'file' : 'files'} found'
-        : later
-            ? '${formatCount(t.background)} · analysed in the background'
-            : done
-                ? '${formatCount(t.total)} ${t.total == 1 ? 'file' : 'files'} · ready to search'
-                : '${formatCount(t.analysed)} of ${formatCount(t.total)} analysed';
-    final small = tt.labelSmall?.copyWith(
-      color: done ? _green : cs.onSurfaceVariant,
-      fontWeight: done ? FontWeight.w600 : null,
-      fontFeatures: const [FontFeature.tabularFigures()],
-    );
+    final state = _stateOf(t);
+    final files = '${formatCount(t.files)} ${t.files == 1 ? 'file' : 'files'}';
+    final (String detail, Color detailColor) = switch (state) {
+      _TypeState.ready => ('$files · ready to search', _green),
+      _TypeState.reading => ('${formatCount(t.analysed)} of ${formatCount(t.total)} analysed', _brand),
+      _TypeState.waiting => ('$files · waiting', cs.onSurfaceVariant),
+      _TypeState.later => ('$files · after Search opens', cs.onSurfaceVariant),
+    };
     final tile = Container(
       margin: compact ? null : const EdgeInsets.only(bottom: 6),
-      padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+      padding: const EdgeInsets.fromLTRB(12, 9, 12, 9),
       decoration: BoxDecoration(
-        color: cs.surface,
+        color: state == _TypeState.ready ? _green.withValues(alpha: 0.06) : cs.surface,
         borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: done ? _green.withValues(alpha: 0.45) : cs.outlineVariant),
+        border: Border.all(
+          color: switch (state) {
+            _TypeState.ready => _green.withValues(alpha: 0.35),
+            _TypeState.reading => _brand.withValues(alpha: 0.45),
+            _ => cs.outlineVariant,
+          },
+        ),
       ),
       child: Row(children: [
-        Icon(done ? Icons.check_circle_rounded : kind.icon, size: 20, color: done ? _green : kind.color),
+        Icon(state == _TypeState.ready ? Icons.check_circle_rounded : kind.icon,
+            size: 20, color: state == _TypeState.ready ? _green : kind.color),
         const SizedBox(width: 10),
         Expanded(
-          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          child: Column(mainAxisAlignment: MainAxisAlignment.center, crossAxisAlignment: CrossAxisAlignment.start, children: [
             Row(children: [
               Expanded(
                 child: Text(typeLabel(t.ext),
@@ -416,31 +508,68 @@ class _TypeRow extends StatelessWidget {
                     overflow: TextOverflow.ellipsis,
                     style: tt.labelLarge?.copyWith(fontWeight: FontWeight.w700)),
               ),
-              if (!scanning && !later)
-                Text('$percent%',
-                    style: tt.labelLarge?.copyWith(
+              if (state == _TypeState.reading)
+                Text('${(t.fraction * 100).floor()}%',
+                    style: tt.labelMedium?.copyWith(
                       fontWeight: FontWeight.w800,
-                      color: done ? _green : _brand,
+                      color: _brand,
                       fontFeatures: const [FontFeature.tabularFigures()],
                     )),
             ]),
-            const SizedBox(height: 6),
-            ClipRRect(
-              borderRadius: BorderRadius.circular(3),
-              child: LinearProgressIndicator(
-                value: scanning ? null : (later ? 0 : t.fraction),
-                minHeight: 5,
-                backgroundColor: cs.surfaceContainerHigh,
-                color: done ? _green : _brand,
-              ),
-            ),
-            const SizedBox(height: 5),
-            Text(detail, maxLines: 1, overflow: TextOverflow.ellipsis, style: small),
+            const SizedBox(height: 4),
+            if (state == _TypeState.reading) ...[
+              _Bar(value: t.fraction, color: _brand),
+              const SizedBox(height: 4),
+            ],
+            Text(detail,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: tt.labelSmall?.copyWith(
+                  color: detailColor,
+                  fontWeight: state == _TypeState.ready ? FontWeight.w600 : null,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                )),
           ]),
         ),
       ]),
     );
-    return Tooltip(message: '${typeLabel(t.ext)} files\n$detail', child: tile);
+    final waiting = state == _TypeState.waiting || state == _TypeState.later;
+    return waiting ? Opacity(opacity: 0.55, child: tile) : tile;
+  }
+}
+
+/// Under the counters: which type is being read now (not every file name flashing by).
+class _CurrentType extends StatelessWidget {
+  const _CurrentType({required this.types, required this.scanning, required this.scanned});
+  final List<TypeProgress> types;
+  final bool scanning;
+  final int scanned;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+    final reading = [for (final t in types) if (_stateOf(t) == _TypeState.reading) t];
+    final text = scanning
+        ? '${formatCount(scanned)} files looked at so far'
+        : reading.isEmpty
+            ? 'Preparing…'
+            : 'Analysing ${reading.map((t) => typeLabel(t.ext)).join(' and ')}';
+    return Container(
+      height: 36,
+      padding: const EdgeInsets.symmetric(horizontal: 12),
+      decoration: BoxDecoration(color: cs.surfaceContainerLow, borderRadius: BorderRadius.circular(10)),
+      child: Row(children: [
+        Icon(scanning ? Icons.search_rounded : Icons.auto_awesome_outlined, size: 15, color: cs.onSurfaceVariant),
+        const SizedBox(width: 8),
+        Expanded(
+          child: Text(text,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant, fontFeatures: const [FontFeature.tabularFigures()])),
+        ),
+      ]),
+    );
   }
 }
 
@@ -457,12 +586,9 @@ double _typesFraction(IndexProgress p) {
 
 /// Gradient progress ring.
 class _Ring extends StatelessWidget {
-  const _Ring({required this.value, required this.child, this.spin});
+  const _Ring({required this.value, required this.child});
   final double value;
   final Widget child;
-
-  /// Angle of a spinning arc shown instead of progress (no total known yet).
-  final double? spin;
 
   @override
   Widget build(BuildContext context) {
@@ -473,7 +599,7 @@ class _Ring extends StatelessWidget {
         tween: Tween(end: value),
         duration: const Duration(milliseconds: 200),
         builder: (_, v, __) => CustomPaint(
-          painter: _RingPainter(v, Theme.of(context).colorScheme.surfaceContainerHigh, spin: spin),
+          painter: _RingPainter(v, Theme.of(context).colorScheme.surfaceContainerHigh),
           child: Center(child: child),
         ),
       ),
@@ -482,10 +608,9 @@ class _Ring extends StatelessWidget {
 }
 
 class _RingPainter extends CustomPainter {
-  _RingPainter(this.value, this.track, {this.spin});
+  _RingPainter(this.value, this.track);
   final double value;
   final Color track;
-  final double? spin;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -510,21 +635,6 @@ class _RingPainter extends CustomPainter {
         ..strokeWidth = stroke
         ..color = track,
     );
-    final spin = this.spin;
-    if (spin != null) {
-      canvas.drawArc(
-        arcRect,
-        spin,
-        math.pi * 0.5,
-        false,
-        Paint()
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = stroke
-          ..strokeCap = StrokeCap.round
-          ..color = _brand,
-      );
-      return;
-    }
     if (value <= 0) return;
     final sweep = math.pi * 2 * value;
     canvas.drawArc(
@@ -551,7 +661,7 @@ class _RingPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(_RingPainter old) => old.value != value || old.track != track || old.spin != spin;
+  bool shouldRepaint(_RingPainter old) => old.value != value || old.track != track;
 }
 
 /// "Find files → Read contents → Ready" tracker.
@@ -680,37 +790,6 @@ class _Stat extends StatelessWidget {
           Text(label, style: tt.labelSmall?.copyWith(color: cs.onSurfaceVariant)),
         ]),
       ),
-    );
-  }
-}
-
-class _CurrentFile extends StatelessWidget {
-  const _CurrentFile({required this.path});
-  final String? path;
-
-  @override
-  Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    final tt = Theme.of(context).textTheme;
-    return Container(
-      height: 36,
-      padding: const EdgeInsets.symmetric(horizontal: 12),
-      decoration: BoxDecoration(
-        color: cs.surfaceContainerLow,
-        borderRadius: BorderRadius.circular(10),
-      ),
-      child: Row(children: [
-        Icon(Icons.description_outlined, size: 15, color: cs.onSurfaceVariant),
-        const SizedBox(width: 8),
-        Expanded(
-          child: Text(
-            path == null ? 'Preparing…' : friendlyPath(path!),
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant, fontFamily: 'monospace', fontSize: 11.5),
-          ),
-        ),
-      ]),
     );
   }
 }

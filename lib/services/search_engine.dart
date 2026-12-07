@@ -483,8 +483,21 @@ class _Run {
   final found = <_Found>[];
   final seen = <int>{};
   int _nameId = 0; // phase 1 cursor
-  List<IndexedFile>? _toCheck; // phase 2 work list
+  // phase 2b: ids of files whose text must be checked, built in slices.
+  List<int>? _toCheck;
+  List<int>? _srcIds; // candidates from the word index (null = every file)
+  int _bi = 0; // build cursor
+  bool _built = false;
   int _ci = 0;
+  // Matches per kind / type, kept up to date as files are found (not recounted per update).
+  final _kindCounts = <FileKind, int>{};
+  final _extCounts = <String, int>{};
+
+  void _add(_Found h) {
+    found.add(h);
+    _kindCounts[h.f.kind] = (_kindCounts[h.f.kind] ?? 0) + 1;
+    _extCounts[h.f.ext] = (_extCounts[h.f.ext] ?? 0) + 1;
+  }
   final _textIds = <int>{}; // found by name or text – object matches are added to them
   bool _objectsDone = false;
 
@@ -511,7 +524,7 @@ class _Run {
         seen.add(id);
         final inContent = f.content.isNotEmpty && re.hasMatch(f.content);
         final objs = objCand.contains(id) ? _matchedLabels(f) : const <ImageLabel>[];
-        found.add(_Found(f, SearchEngine._score(f, true, inContent, re, qLower, now) + _objScore(objs), true, inContent,
+        _add(_Found(f, SearchEngine._score(f, true, inContent, re, qLower, now) + _objScore(objs), true, inContent,
             objects: objs));
         _textIds.add(id);
         if (out()) return false; // its text was checked too – mind the time
@@ -521,30 +534,48 @@ class _Run {
 
     // One typed character: file names only. Nearly every file's text has it, so
     // checking them all would be slow and the list useless.
-    if (query.trim().length < 2) _toCheck ??= const [];
+    if (query.trim().length < 2 && !_built) {
+      _built = true;
+      _toCheck = const [];
+    }
 
     // phase 2a: which files can contain every typed word (from the word index)
-    if (_toCheck == null && !candidates.done) {
+    if (!_built && !candidates.done) {
       if (!candidates.step(out)) return false;
       cand = candidates.scanAll ? null : candidates.result;
     }
 
-    // phase 2b: text inside files – only candidates from the word index, all of them
-    final list = _toCheck ??= [
-      if (cand == null)
-        for (var id = 0; id < docs.length; id++)
-          if (docs[id] case final f? when f.content.isNotEmpty && !seen.contains(id) && _inScope(f)) f,
-      if (cand != null)
-        for (final id in cand!)
-          if (!seen.contains(id))
-            if (docs[id] case final f? when f.content.isNotEmpty && _inScope(f)) f,
-    ]..sort((a, b) => b.modifiedMs.compareTo(a.modifiedMs)); // newest first → shows up first
+    // phase 2b: text inside files – only candidates from the word index, all of them.
+    // The list is built in slices too: a short word can have a hundred thousand
+    // candidates, and building it in one go froze typing for tens of milliseconds.
+    if (!_built) {
+      final src = _srcIds ??= cand?.toList(growable: false);
+      final n = src == null ? docs.length : src.length;
+      final ids = _toCheck ??= <int>[];
+      while (_bi < n) {
+        final id = src == null ? _bi : src[_bi];
+        _bi++;
+        if (!seen.contains(id)) {
+          final f = docs[id];
+          if (f != null && f.content.isNotEmpty && _inScope(f)) ids.add(id);
+        }
+        if ((_bi & 2047) == 0 && out()) return false;
+      }
+      // Newest first, so they show up first – when few enough to sort in a blink.
+      if (ids.length <= 5000) {
+        ids.sort((a, b) => docs[b]!.modifiedMs.compareTo(docs[a]!.modifiedMs));
+      }
+      _built = true;
+      if (out()) return false;
+    }
+    final list = _toCheck!;
     while (_ci < list.length) {
-      final f = list[_ci++];
+      final f = docs[list[_ci++]];
+      if (f == null) continue;
       if (re.hasMatch(f.content)) {
         final id = e._ids[f.path]!;
         final objs = objCand.contains(id) ? _matchedLabels(f) : const <ImageLabel>[];
-        found.add(_Found(f, SearchEngine._score(f, false, true, re, qLower, now) + _objScore(objs), false, true,
+        _add(_Found(f, SearchEngine._score(f, false, true, re, qLower, now) + _objScore(objs), false, true,
             objects: objs));
         _textIds.add(id);
       }
@@ -563,7 +594,7 @@ class _Run {
         final age = max(0, now - f.modifiedMs) / 86400000;
         // Among images, below exact text matches (≥ 8): a photo that shows a bird ranks after
         // a picture whose text says "bird". (Images list before other files – see kindGroup.)
-        found.add(_Found(f, (1 + _objScore(objs) * 0.75) * (1 + 0.15 * exp(-age / 180)), false, false, objects: objs));
+        _add(_Found(f, (1 + _objScore(objs) * 0.75) * (1 + 0.15 * exp(-age / 180)), false, false, objects: objs));
       }
     }
     return true;
@@ -585,30 +616,43 @@ class _Run {
 
   SearchResult result({bool partial = false}) {
     final limit = partial ? min(this.limit, 60) : this.limit;
-    final kindCounts = <FileKind, int>{};
-    final extCounts = <String, int>{};
-    for (final h in found) {
-      kindCounts[h.f.kind] = (kindCounts[h.f.kind] ?? 0) + 1;
-      extCounts[h.f.ext] = (extCounts[h.f.ext] ?? 0) + 1;
-    }
-    final shown = [
-      for (final h in found)
-        if ((kinds == null || kinds!.contains(h.f.kind)) && (ext == null || h.f.ext == ext)) h,
-    ];
     // A typed extension ("pdf", ".pdf"): files of that type first. Then images, videos,
     // documents and the rest; best matches first in each group.
     final te = typedExt;
-    shown.sort((a, b) {
+    int order(_Found a, _Found b) {
       if (te != null) {
         final ea = a.f.ext == te, eb = b.f.ext == te;
         if (ea != eb) return ea ? -1 : 1;
       }
       final g = a.group.compareTo(b.group);
       return g != 0 ? g : b.score.compareTo(a.score);
-    });
+    }
+
+    // Only the best [limit] are listed: keep those (sorted) instead of sorting every match
+    // – short queries match 100 000+ files, and sorting them all on every update made
+    // typing and the list stutter.
+    final top = <_Found>[];
+    var total = 0;
+    for (final h in found) {
+      if (kinds != null && !kinds!.contains(h.f.kind)) continue;
+      if (ext != null && h.f.ext != ext) continue;
+      total++;
+      if (top.length == limit && order(h, top.last) >= 0) continue;
+      var lo = 0, hi = top.length;
+      while (lo < hi) {
+        final mid = (lo + hi) >> 1;
+        if (order(h, top[mid]) < 0) {
+          hi = mid;
+        } else {
+          lo = mid + 1;
+        }
+      }
+      top.insert(lo, h);
+      if (top.length > limit) top.removeLast();
+    }
     final highlights = [query, ...toks];
     final hits = [
-      for (final h in shown.take(limit))
+      for (final h in top)
         SearchHit(
           h.f,
           h.score,
@@ -628,8 +672,8 @@ class _Run {
           objects: h.objects,
         ),
     ];
-    return SearchResult(hits, shown.length, sw.elapsed,
-        kindCounts: kindCounts, extCounts: extCounts, more: partial);
+    return SearchResult(hits, total, sw.elapsed,
+        kindCounts: Map.of(_kindCounts), extCounts: Map.of(_extCounts), more: partial);
   }
 }
 

@@ -698,7 +698,15 @@ class Indexer {
               final byPath = {for (final f in batch) f.path: f};
               var micros = 0;
               var doneUnits = 0.0;
+              // Adding a batch's words to the search index runs on the UI thread: pause
+              // every few milliseconds so typing in Search (open while this goes on)
+              // stays smooth.
+              final slice = Stopwatch()..start();
               for (final r in results) {
+                if (slice.elapsedMilliseconds >= 4) {
+                  await Future<void>.delayed(Duration.zero);
+                  slice.reset();
+                }
                 final f = byPath[r.path];
                 if (f == null) continue;
                 micros += r.micros;
