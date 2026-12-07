@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -23,8 +24,23 @@ class OnboardingScreen extends StatefulWidget {
 class _OnboardingScreenState extends State<OnboardingScreen> {
   bool _analysing = false;
   bool _asking = false;
+  StreamSubscription<TypeReady>? _typeReady;
 
   AppController get c => widget.controller;
+
+  @override
+  void dispose() {
+    _typeReady?.cancel();
+    super.dispose();
+  }
+
+  /// The first file type fully analysed opens Search; the rest go on in the background.
+  void _watchTypes() {
+    _typeReady ??= c.typeReady.listen((t) {
+      _typeReady?.cancel();
+      if (mounted) c.completeOnboarding();
+    });
+  }
 
   Future<void> _start() async {
     setState(() => _asking = true);
@@ -38,6 +54,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
         content: Text('Without full storage access only some folders can be searched. You can change this in Settings later.'),
       ));
     }
+    _watchTypes();
     setState(() {
       _asking = false;
       _analysing = true;

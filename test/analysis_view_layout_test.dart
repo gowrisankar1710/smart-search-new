@@ -17,6 +17,17 @@ List<RootProgress> _roots(int n) => [
         ),
     ];
 
+const _exts = ['pdf', 'docx', 'xlsx', 'pptx', 'txt', 'md', 'jpg', 'png', 'heic', 'json', 'html', 'csv', 'mp4', 'dart', ''];
+List<TypeProgress> _types() => [
+      for (var i = 0; i < _exts.length; i++)
+        TypeProgress(
+          ext: _exts[i],
+          files: 900 + i * 53,
+          analysed: i < 4 ? 900 + i * 53 : 120 + i,
+          background: _exts[i] == 'mp4' ? 900 + i * 53 : 0,
+        ),
+    ];
+
 IndexProgress _progress(IndexPhase phase, int roots) => IndexProgress(
       phase: phase,
       found: 50000,
@@ -26,6 +37,7 @@ IndexProgress _progress(IndexPhase phase, int roots) => IndexProgress(
       scanned: 48211,
       current: r'C:\Users\me\Documents\a very long folder name\report final v3.pdf',
       roots: _roots(roots),
+      types: _types(),
     );
 
 Future<void> _pump(WidgetTester tester, Size size, Future<IndexSummary> Function(void Function(IndexProgress)) start) async {
@@ -48,7 +60,7 @@ void main() {
           return never.future;
         });
         expect(tester.takeException(), isNull);
-        // Wide windows don't scroll the page: only the folder grid may scroll.
+        // Wide windows don't scroll the page: only the file type grid may scroll.
         if (size.width >= 860) expect(find.byType(SingleChildScrollView), findsNothing);
         await tester.pumpWidget(const SizedBox()); // stops the ticker
       });

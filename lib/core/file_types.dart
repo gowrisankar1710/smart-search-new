@@ -116,3 +116,54 @@ FileCategory? categoryOf(String ext) {
   if (hasExtractableText(ext)) return FileCategory.documents;
   return null;
 }
+
+// ------------------------------------------------------------------ file types (extensions)
+
+/// How a file type is named on screen: ".pdf", or "No extension" (Makefile, LICENSE…).
+String typeLabel(String ext) => ext.isEmpty ? 'No extension' : '.$ext';
+
+/// Everyday documents first (PDF, Word, Excel, PowerPoint, plain notes), then pictures,
+/// then code and other text, then anything else. The analysis reads one file type at a
+/// time in this order, so the types people search most are ready first.
+int typeTier(String ext) {
+  switch (kindForExt(ext)) {
+    case FileKind.pdf:
+    case FileKind.document:
+    case FileKind.spreadsheet:
+    case FileKind.presentation:
+      return 0;
+    case FileKind.image:
+      return 1;
+    case FileKind.text:
+      return const {'txt', 'md', 'markdown', 'eml', 'html', 'htm', 'json', 'xml'}.contains(ext) ? 0 : 2;
+    case FileKind.video:
+      return 4;
+    default:
+      return 3;
+  }
+}
+
+/// [files] grouped by extension, one type after another: types in [typeTier] order, and
+/// within a tier the type that is quickest to read in full ([cost] summed) first – so the
+/// first type is ready to search as soon as possible. Within a type, [files] keep their
+/// order. Returns the type order too.
+(List<T>, List<String>) groupByType<T>(List<T> files, String Function(T) extOf, double Function(T) cost) {
+  final total = <String, double>{};
+  for (final f in files) {
+    final e = extOf(f);
+    total[e] = (total[e] ?? 0) + cost(f);
+  }
+  final order = total.keys.toList()
+    ..sort((a, b) {
+      final t = typeTier(a).compareTo(typeTier(b));
+      if (t != 0) return t;
+      final c = total[a]!.compareTo(total[b]!);
+      return c != 0 ? c : a.compareTo(b);
+    });
+  final rank = {for (var i = 0; i < order.length; i++) order[i]: i};
+  final byType = List.generate(order.length, (_) => <T>[]);
+  for (final f in files) {
+    byType[rank[extOf(f)]!].add(f);
+  }
+  return ([for (final g in byType) ...g], order);
+}

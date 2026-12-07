@@ -46,16 +46,25 @@ class RecentAdd {
   FileKind get kind => kindForExt(extensionOf(path));
 }
 
-/// Per sidebar category (by file kind): files with something inside to read, how many
-/// still wait, and how far the one being read has got – the Search screen's cards.
-class KindProgress {
+/// Files of one type (extension) found on this computer, and how many still wait.
+class TypeCount {
+  TypeCount(this.ext);
+  final String ext;
   int total = 0;
   int left = 0;
 
-  /// Part of a file read so far (a video being watched), 0–1.
-  double partial = 0;
-  int get done => total - left;
-  double get fraction => total == 0 ? 1 : ((done + partial) / total).clamp(0.0, 1.0);
+  /// Fully analysed: every file of this type is searchable (see [AppController.fileTypes]).
+  bool ready = false;
+  FileKind get kind => kindForExt(ext);
+}
+
+/// A file type has just been fully analysed: every file of it is searchable.
+class TypeReady {
+  const TypeReady(this.ext, this.stillAnalysing);
+  final String ext;
+
+  /// Types still being analysed, in the order they will be ready (roughly).
+  final List<String> stillAnalysing;
 }
 
 /// The numbers shown by the Search screen's timing strip and the Timer screen.
@@ -271,6 +280,7 @@ class AppController extends ChangeNotifier {
 
   void _onProgress(IndexProgress pr) {
     backgroundProgress = pr.phase == IndexPhase.done ? null : pr;
+    _checkTypes(force: pr.phase == IndexPhase.done);
     if (_fresh.isNotEmpty) {
       final read = _fresh.where((f) => !f.isPending).toList();
       if (read.isNotEmpty) {
@@ -569,13 +579,38 @@ class AppController extends ChangeNotifier {
     await indexer.cancel();
     backgroundProgress = null;
     _rewatch(); // the user has started: files added while this runs join it
-    final summary = await indexer.run(
-      roots: only ?? roots,
-      skipPaths: Locations.skipPaths(),
-      onProgress: onProgress,
-      videos: false,
-      images: false, // images and videos: background, after Search opens
-    );
+    // Each file type that finishes from here on is announced (see [typeReady]).
+    _typeSession = true;
+    _analysing = true;
+    _typesLeft.clear();
+    readyTypes.clear();
+    var seeded = false;
+    final IndexSummary summary;
+    try {
+      summary = await indexer.run(
+        roots: only ?? roots,
+        skipPaths: Locations.skipPaths(),
+        onProgress: (pr) {
+          onProgress(pr);
+          // Once the walk is over, Search may already be open for the first type ready:
+          // it shows this run's progress, like a background run's.
+          if (pr.phase == IndexPhase.analysing || pr.phase == IndexPhase.done) {
+            if (!seeded) {
+              seeded = true;
+              _checkTypes(force: true); // every type waiting, before any is read
+            }
+            _onProgress(pr);
+          }
+        },
+        // One file type after another, pictures included (their text and what they
+        // show). Videos take minutes each: the background run reads them next.
+        videos: false,
+      );
+    } finally {
+      _analysing = false;
+    }
+    backgroundProgress = null;
+    _checkTypes(force: true);
     if (only == null && summary.scanComplete) {
       // Every root was just walked: the next walk is the usual periodic one.
       _fullScanDone = true;
@@ -592,6 +627,94 @@ class AppController extends ChangeNotifier {
     if (store.initialDone) startBackground(); // videos (first launch: completeOnboarding)
     return summary;
   }
+
+  // ------------------------------------------------------------------ file types
+
+  /// An analysis is announcing each file type as it becomes fully analysed.
+  bool _typeSession = false;
+  bool _analysing = false;
+
+  /// Types with files still waiting, in this analysis.
+  final Set<String> _typesLeft = {};
+
+  /// Types fully analysed in this analysis, in the order they were done.
+  final List<String> readyTypes = [];
+  final _typeReady = StreamController<TypeReady>.broadcast();
+  DateTime _typesCheckedAt = DateTime(2000);
+
+  /// Fires each time a file type is fully analysed while an analysis (and the background
+  /// reading after it) is going on. The first one opens Search on that type.
+  Stream<TypeReady> get typeReady => _typeReady.stream;
+
+  /// File types still being analysed, everyday documents first.
+  List<String> get typesInProgress => _ordered(_typesLeft);
+
+  static List<String> _ordered(Iterable<String> exts) => exts.toList()
+    ..sort((a, b) {
+      final t = typeTier(a).compareTo(typeTier(b));
+      return t != 0 ? t : a.compareTo(b);
+    });
+
+  void _checkTypes({bool force = false}) {
+    if (!_typeSession) return;
+    final now = DateTime.now();
+    if (!force && now.difference(_typesCheckedAt) < const Duration(milliseconds: 700)) return;
+    _typesCheckedAt = now;
+    final left = <String>{};
+    for (final f in store.files.values) {
+      if (f.isPending) left.add(f.ext);
+    }
+    // Videos wait for background reading; with it off they never finish – not announced.
+    if (!store.backgroundEnabled) left.removeWhere((e) => kindForExt(e) == FileKind.video);
+    _typesLeft.addAll(left);
+    final done = _ordered(_typesLeft.where((e) => !left.contains(e)));
+    _typesLeft.removeAll(done);
+    if (!store.backgroundEnabled) _typesLeft.removeWhere((e) => kindForExt(e) == FileKind.video);
+    for (final e in done) {
+      readyTypes.add(e);
+      _typeReady.add(TypeReady(e, typesInProgress));
+    }
+    if (_typesLeft.isEmpty && !_analysing) _typeSession = false;
+    if (done.isNotEmpty) {
+      _types = null;
+      notifyListeners();
+    }
+  }
+
+  (DateTime, List<TypeCount>)? _types;
+
+  /// Types that have been fully analysed. A type stays ready when a new file of it
+  /// appears later: the rest of it remains searchable while that one file is read.
+  final Set<String> _everReady = {};
+
+  /// Every file type found on this computer (only those that exist): fully analysed ones
+  /// first, each group in A–Z order (".pdf" before ".txt"; no extension last).
+  /// Files known by name only (archives, music…) count too: nothing in them to analyse.
+  List<TypeCount> fileTypes() {
+    final now = DateTime.now();
+    if (_types != null && now.difference(_types!.$1) < const Duration(milliseconds: 700)) return _types!.$2;
+    final by = <String, TypeCount>{};
+    for (final f in store.files.values) {
+      final t = by.putIfAbsent(f.ext, () => TypeCount(f.ext));
+      t.total++;
+      if (f.isPending) t.left++;
+    }
+    for (final t in by.values) {
+      if (t.left == 0) _everReady.add(t.ext);
+      t.ready = _everReady.contains(t.ext);
+    }
+    final out = by.values.toList()
+      ..sort((a, b) {
+        if (a.ready != b.ready) return a.ready ? -1 : 1;
+        if (a.ext.isEmpty != b.ext.isEmpty) return a.ext.isEmpty ? 1 : -1;
+        return a.ext.compareTo(b.ext);
+      });
+    _types = (now, out);
+    return out;
+  }
+
+  /// The file types that can be searched: fully analysed ones.
+  Set<String> get searchableTypes => {for (final t in fileTypes()) if (t.ready) t.ext};
 
   // ------------------------------------------------------------------ search timing
 
@@ -667,28 +790,6 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
-  (DateTime, Map<FileKind, KindProgress>)? _kinds;
-
-  /// True while a run is reading file contents (not just walking folders).
-  bool get readingContents => backgroundProgress != null && indexer.isRunning;
-
-  /// Per file kind: files whose contents are read, and how many still wait.
-  Map<FileKind, KindProgress> kindProgress() {
-    final now = DateTime.now();
-    if (_kinds != null && now.difference(_kinds!.$1) < const Duration(milliseconds: 700)) return _kinds!.$2;
-    final out = {for (final k in FileKind.values) k: KindProgress()};
-    for (final f in store.files.values) {
-      if (f.status == IndexStatus.nameOnly) continue; // nothing inside to read
-      final k = out[f.kind]!;
-      k.total++;
-      if (f.isPending) k.left++;
-    }
-    final pr = backgroundProgress;
-    if (pr?.video != null) out[FileKind.video]!.partial = pr!.videoFraction;
-    _kinds = (now, out);
-    return out;
-  }
-
   Future<void> _checkSpeech() async => speechInVideos = await speechAccess() == SpeechAccess.granted;
 
   /// The system prompts were answered. The first time speech is allowed, videos read
@@ -708,6 +809,7 @@ class AppController extends ChangeNotifier {
     unawaited(store.save());
   }
 
+  /// Search opens; the analysis of the remaining file types goes on in the background.
   void completeOnboarding() {
     store.initialDone = true;
     unawaited(store.save());
@@ -795,6 +897,7 @@ class AppController extends ChangeNotifier {
   void dispose() {
     _autoScanTimer?.cancel();
     _saveSoon?.cancel();
+    unawaited(_typeReady.close());
     watcher.stop();
     super.dispose();
   }

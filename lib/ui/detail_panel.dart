@@ -18,9 +18,12 @@ const _previewable = {'png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp'};
 
 /// Right-hand panel: preview + details of the selected result, or index overview.
 class DetailPanel extends StatelessWidget {
-  const DetailPanel({super.key, required this.hit, required this.controller});
+  const DetailPanel({super.key, required this.hit, required this.controller, this.types});
   final SearchHit? hit;
   final AppController controller;
+
+  /// Shown with the overview when no result is selected: the file types on this computer.
+  final Widget? types;
 
   @override
   Widget build(BuildContext context) {
@@ -33,7 +36,7 @@ class DetailPanel extends StatelessWidget {
       child: AnimatedSwitcher(
         duration: const Duration(milliseconds: 160),
         child: hit == null
-            ? _Overview(controller: controller, key: const ValueKey('overview'))
+            ? _Overview(controller: controller, types: types, key: const ValueKey('overview'))
             : _FileDetails(hit: hit!, key: ValueKey(hit!.file.path)),
       ),
     );
@@ -246,8 +249,9 @@ class _Preview extends StatelessWidget {
 }
 
 class _Overview extends StatelessWidget {
-  const _Overview({super.key, required this.controller});
+  const _Overview({super.key, required this.controller, this.types});
   final AppController controller;
+  final Widget? types;
 
   @override
   Widget build(BuildContext context) {
@@ -289,41 +293,9 @@ class _Overview extends StatelessWidget {
         ]),
       ),
       const SizedBox(height: 22),
-      const _Section('Tips'),
-      const _Tip(Icons.format_quote_rounded, 'Type words exactly as they appear – files containing them are listed first.'),
-      const _Tip(Icons.image_search_rounded, 'Text inside screenshots and photos is searchable too.'),
-      const _Tip(Icons.center_focus_strong_rounded,
-          'Search what a photo shows – “saree”, “birds on stones”, “cake” – even with no text in it.'),
-      const _Tip(Icons.smart_display_outlined,
-          'Videos too: search what is shown or said, and playback starts at that moment.'),
-      const _Tip(Icons.mouse_outlined, 'Click a result to preview it here, double-click to open.'),
-      const _Tip(Icons.keyboard_return_rounded, 'Press Enter to open the top result, Esc to clear.'),
+      const _Section('File types'),
+      if (types != null) types!,
     ]);
-  }
-}
-
-class _Tip extends StatelessWidget {
-  const _Tip(this.icon, this.text);
-  final IconData icon;
-  final String text;
-
-  @override
-  Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    final tt = Theme.of(context).textTheme;
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 12),
-      child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Container(
-          width: 28,
-          height: 28,
-          decoration: BoxDecoration(color: cs.surfaceContainerLow, borderRadius: BorderRadius.circular(8)),
-          child: Icon(icon, size: 16, color: cs.onSurfaceVariant),
-        ),
-        const SizedBox(width: 10),
-        Expanded(child: Text(text, style: tt.bodySmall?.copyWith(height: 1.45, color: cs.onSurfaceVariant))),
-      ]),
-    );
   }
 }
 

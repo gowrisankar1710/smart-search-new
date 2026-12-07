@@ -38,7 +38,7 @@ class SearchHit {
 
 class SearchResult {
   const SearchResult(this.hits, this.total, this.took,
-      {this.exact = true, this.kindCounts = const {}, this.more = false});
+      {this.exact = true, this.kindCounts = const {}, this.extCounts = const {}, this.more = false});
   static const empty = SearchResult([], 0, Duration.zero);
   final List<SearchHit> hits;
   final int total;
@@ -49,6 +49,9 @@ class SearchResult {
 
   /// Matches per file kind, before the kind filter – drives the sidebar counts.
   final Map<FileKind, int> kindCounts;
+
+  /// Matches per file type (extension), before the one-type filter – the type counts.
+  final Map<String, int> extCounts;
 
   /// True when there were too many candidates to check them all within the time budget.
   final bool more;
@@ -200,8 +203,9 @@ class SearchEngine {
 
   // ------------------------------------------------------------------ querying
   /// Synchronous search (used by tests and small indexes): runs the whole job at once.
-  SearchResult find(String query, {Set<FileKind>? kinds, String? under, int limit = 500}) {
-    final run = _begin(query, kinds, under, limit);
+  SearchResult find(String query,
+      {Set<FileKind>? kinds, String? under, String? ext, Set<String>? exts, int limit = 500}) {
+    final run = _begin(query, kinds, under, ext, exts, limit);
     if (run == null) return SearchResult.empty;
     while (!run.step(null)) {}
     return run.result();
@@ -214,11 +218,13 @@ class SearchEngine {
     String query, {
     Set<FileKind>? kinds,
     String? under,
+    String? ext,
+    Set<String>? exts,
     int limit = 500,
     required bool Function() cancelled,
     void Function(SearchResult partial)? onPartial,
   }) async {
-    final run = _begin(query, kinds, under, limit);
+    final run = _begin(query, kinds, under, ext, exts, limit);
     if (run == null) return SearchResult.empty;
     final sinceEmit = Stopwatch()..start();
     while (!run.step(const Duration(milliseconds: 8))) {
@@ -232,7 +238,9 @@ class SearchEngine {
     return run.result();
   }
 
-  _Run? _begin(String query, Set<FileKind>? kinds, String? under, int limit) {
+  /// [ext]: list only files with this extension (lower case, no dot) – one file type.
+  /// [exts]: the file types that may be searched at all (those fully analysed).
+  _Run? _begin(String query, Set<FileKind>? kinds, String? under, String? ext, Set<String>? exts, int limit) {
     final q = query.trim();
     if (q.isEmpty || _ids.isEmpty) return null;
     final toks = rawWords(q).toList();
@@ -244,7 +252,7 @@ class SearchEngine {
     final objKeys = [for (final w in objWords) objectKeys(w)];
     final objCand = _objectCandidates(objKeys);
     return _Run(this, re, toks.length == 1 ? toks.single.toLowerCase() : null, q, toks, _Candidates(this, toks), kinds,
-        under, limit,
+        under, ext, exts, limit,
         objCand: objCand, objKeys: {for (final k in objKeys) ...k});
   }
 
@@ -437,7 +445,7 @@ class _Candidates {
 
 /// One search in progress: scans names, then confirms candidate files' text, in slices.
 class _Run {
-  _Run(this.e, this.re, this.single, this.query, this.toks, this.candidates, this.kinds, this.under, this.limit,
+  _Run(this.e, this.re, this.single, this.query, this.toks, this.candidates, this.kinds, this.under, this.ext, this.exts, this.limit,
       {required this.objCand, required this.objKeys})
       : qLower = toks.isEmpty ? query.toLowerCase() : toks.join(' ').toLowerCase();
 
@@ -452,6 +460,8 @@ class _Run {
   final Set<String> objKeys; // label words the query asks for
   final Set<FileKind>? kinds;
   final String? under;
+  final String? ext;
+  final Set<String>? exts;
   final int limit;
   final String qLower;
   final now = DateTime.now().millisecondsSinceEpoch;
@@ -470,7 +480,8 @@ class _Run {
           if (labelWords(l.id).any(objKeys.contains)) l,
       ];
 
-  bool _inScope(IndexedFile f) => under == null || p.isWithin(under!, f.path);
+  bool _inScope(IndexedFile f) =>
+      (exts == null || exts!.contains(f.ext)) && (under == null || p.isWithin(under!, f.path));
   bool _nameHas(IndexedFile f) => single != null ? f.nameLower.contains(single!) : re.hasMatch(f.name);
 
   /// Does a slice of work; returns true when finished. [slice] null = run to the end.
@@ -562,10 +573,15 @@ class _Run {
   SearchResult result({bool partial = false}) {
     final limit = partial ? min(this.limit, 60) : this.limit;
     final kindCounts = <FileKind, int>{};
+    final extCounts = <String, int>{};
     for (final h in found) {
       kindCounts[h.f.kind] = (kindCounts[h.f.kind] ?? 0) + 1;
+      extCounts[h.f.ext] = (extCounts[h.f.ext] ?? 0) + 1;
     }
-    final shown = kinds == null ? List.of(found) : found.where((h) => kinds!.contains(h.f.kind)).toList();
+    final shown = [
+      for (final h in found)
+        if ((kinds == null || kinds!.contains(h.f.kind)) && (ext == null || h.f.ext == ext)) h,
+    ];
     // Images first, then videos, then documents, then the rest; best matches first in each group.
     shown.sort((a, b) {
       final g = a.group.compareTo(b.group);
@@ -593,7 +609,8 @@ class _Run {
           objects: h.objects,
         ),
     ];
-    return SearchResult(hits, shown.length, sw.elapsed, kindCounts: kindCounts, more: partial);
+    return SearchResult(hits, shown.length, sw.elapsed,
+        kindCounts: kindCounts, extCounts: extCounts, more: partial);
   }
 }
 

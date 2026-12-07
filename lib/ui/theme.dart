@@ -178,31 +178,3 @@ extension FileKindStyle on FileKind {
       };
 }
 
-/// Filter chips shown above the results.
-enum ResultFilter {
-  all('All files', null),
-  documents('Documents', {FileKind.document}),
-  pdf('PDF', {FileKind.pdf}),
-  sheets('Sheets', {FileKind.spreadsheet}),
-  slides('Slides', {FileKind.presentation}),
-  text('Text & code', {FileKind.text}),
-  images('Images', {FileKind.image}),
-  media('Video & audio', {FileKind.video, FileKind.audio}),
-  other('Other', {FileKind.archive, FileKind.other});
-
-  const ResultFilter(this.label, this.kinds);
-  final String label;
-  final Set<FileKind>? kinds;
-
-  IconData get icon => switch (this) {
-        ResultFilter.all => Icons.grid_view_rounded,
-        ResultFilter.documents => Icons.description_outlined,
-        ResultFilter.pdf => Icons.picture_as_pdf_outlined,
-        ResultFilter.sheets => Icons.table_chart_outlined,
-        ResultFilter.slides => Icons.slideshow_outlined,
-        ResultFilter.text => Icons.code_rounded,
-        ResultFilter.images => Icons.image_outlined,
-        ResultFilter.media => Icons.play_circle_outline_rounded,
-        ResultFilter.other => Icons.inventory_2_outlined,
-      };
-}

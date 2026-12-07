@@ -4,6 +4,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 
 import '../app_controller.dart';
+import '../core/file_types.dart';
 import '../services/indexer.dart';
 import 'format.dart';
 import 'theme.dart';
@@ -12,8 +13,8 @@ const _brand = Brand.blue;
 const _accent = Brand.teal;
 const _green = Brand.teal;
 
-/// Live view of the analysis: overall ring, step tracker, exact counters, per folder and
-/// per drive progress, summary.
+/// Live view of the analysis: overall ring, step tracker, exact counters, progress per
+/// file type (.pdf, .docx… across every folder and drive), summary.
 class AnalysisView extends StatefulWidget {
   const AnalysisView({super.key, required this.start, required this.onContinue, this.previous, this.footnote});
 
@@ -77,7 +78,7 @@ class _AnalysisViewState extends State<AnalysisView> {
             : _summary != null
                 ? _DoneBody(
                     summary: _summary!,
-                    roots: _p?.roots ?? const [],
+                    types: _p?.types ?? const [],
                     previous: widget.previous,
                     onContinue: widget.onContinue,
                     wide: wide,
@@ -133,27 +134,27 @@ class _RunningBody extends StatelessWidget {
     final tt = Theme.of(context).textTheme;
     final p = progress;
     final reading = p?.phase == IndexPhase.analysing || p?.phase == IndexPhase.done;
-    final frac = reading ? p!.rootsFraction : 0.0;
+    final frac = reading ? _typesFraction(p!) : 0.0;
     final analysed = p?.rootsAnalysed ?? 0;
+    final types = p?.types ?? const <TypeProgress>[];
     final step = switch (p?.phase) {
       IndexPhase.analysing => 1,
       IndexPhase.done => 2,
       _ => 0,
     };
     final headline = switch (step) {
-      0 => 'Scanning folders & drives',
-      1 => 'Reading documents',
+      0 => 'Finding files by type',
+      1 => 'Analysing type by type',
       _ => 'Wrapping up',
     };
 
-    final roots = p?.roots ?? const <RootProgress>[];
     final note = Row(mainAxisAlignment: MainAxisAlignment.center, children: [
       Icon(Icons.info_outline_rounded, size: 14, color: cs.onSurfaceVariant),
       const SizedBox(width: 6),
       Flexible(
         child: Text(
           footnote ??
-              'Search opens once every document in every folder and drive is read. Images and videos are read next, in the background.',
+              'Search opens as soon as the first file type is fully analysed. The other types go on in the background, and you are told as each one is ready.',
           textAlign: TextAlign.center,
           style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
         ),
@@ -163,10 +164,10 @@ class _RunningBody extends StatelessWidget {
       key: const ValueKey('running'),
       wide: wide,
       right: wide
-          ? _RootPanel(roots: roots, scanning: !reading, fraction: frac)
-          : roots.isEmpty
+          ? _TypePanel(types: types, scanning: !reading, fraction: frac)
+          : types.isEmpty
               ? null
-              : _RootList(roots: roots, scanning: !reading),
+              : _TypeList(types: types, scanning: !reading),
       footer: note,
       left: [
         _Ring(
@@ -208,9 +209,9 @@ class _RunningBody extends StatelessWidget {
           _Stat(icon: Icons.task_alt_rounded, label: 'Files analysed', value: analysed),
           const SizedBox(width: 10),
           _Stat(
-            icon: Icons.speed_rounded,
-            label: 'Files / sec',
-            value: (p?.filesPerSecond ?? 0).round(),
+            icon: Icons.category_outlined,
+            label: 'Types ready of ${types.length}',
+            value: p?.typesReady ?? 0,
           ),
         ]),
         const SizedBox(height: 16),
@@ -265,10 +266,10 @@ class _Split extends StatelessWidget {
   }
 }
 
-/// Wide layout: every folder and drive as a tile in a grid, under an overall bar.
-class _RootPanel extends StatelessWidget {
-  const _RootPanel({required this.roots, required this.scanning, required this.fraction});
-  final List<RootProgress> roots;
+/// Wide layout: every file type (.pdf, .docx…) as a tile in a grid, under an overall bar.
+class _TypePanel extends StatelessWidget {
+  const _TypePanel({required this.types, required this.scanning, required this.fraction});
+  final List<TypeProgress> types;
   final bool scanning;
   final double fraction;
 
@@ -276,24 +277,20 @@ class _RootPanel extends StatelessWidget {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
-    bool show(RootProgress r) => scanning || r.files > 0;
-    final shown = [
-      for (final r in roots) if (!r.drive && show(r)) r,
-      for (final r in roots) if (r.drive && show(r)) r,
-    ];
-    final folders = shown.where((r) => !r.drive).length;
-    final drives = shown.length - folders;
+    final ready = types.where((t) => t.ready).length;
     final done = !scanning && fraction >= 1;
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       Row(crossAxisAlignment: CrossAxisAlignment.end, children: [
         Expanded(
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Text('Folders & drives', style: tt.titleLarge?.copyWith(fontWeight: FontWeight.w700, letterSpacing: -0.3)),
+            Text('File types', style: tt.titleLarge?.copyWith(fontWeight: FontWeight.w700, letterSpacing: -0.3)),
             const SizedBox(height: 2),
             Text(
-              shown.isEmpty
-                  ? 'Looking for folders and drives…'
-                  : '$folders ${folders == 1 ? 'folder' : 'folders'}  ·  $drives ${drives == 1 ? 'drive' : 'drives'}',
+              types.isEmpty
+                  ? 'Looking for files on every folder and drive…'
+                  : scanning
+                      ? '${types.length} ${types.length == 1 ? 'type' : 'types'} found in every folder and drive'
+                      : '$ready of ${types.length} ${types.length == 1 ? 'type' : 'types'} ready to search',
               style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
             ),
           ]),
@@ -322,44 +319,32 @@ class _RootPanel extends StatelessWidget {
         child: GridView.builder(
           padding: EdgeInsets.zero,
           gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-            maxCrossAxisExtent: 400,
+            maxCrossAxisExtent: 280,
             mainAxisExtent: 74,
             mainAxisSpacing: 10,
             crossAxisSpacing: 10,
           ),
-          itemCount: shown.length,
-          itemBuilder: (_, i) => _RootRow(root: shown[i], scanning: scanning, compact: true),
+          itemCount: types.length,
+          itemBuilder: (_, i) => _TypeRow(type: types[i], scanning: scanning, compact: true),
         ),
       ),
     ]);
   }
 }
 
-/// Progress of each folder and drive: files found, files analysed, percentage.
-class _RootList extends StatelessWidget {
-  const _RootList({required this.roots, required this.scanning});
-  final List<RootProgress> roots;
+/// Narrow layout: progress of each file type, one under another.
+class _TypeList extends StatelessWidget {
+  const _TypeList({required this.types, required this.scanning});
+  final List<TypeProgress> types;
 
   /// Still walking the disks: no totals yet, only exact counts of files found.
   final bool scanning;
 
   @override
   Widget build(BuildContext context) {
-    // Once the walk is over, roots with nothing of their own (all their files belong to a
-    // more specific root) have nothing to show.
-    bool show(RootProgress r) => scanning || r.files > 0;
-    final folders = [for (final r in roots) if (!r.drive && show(r)) r];
-    final drives = [for (final r in roots) if (r.drive && show(r)) r];
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-      if (folders.isNotEmpty) ...[
-        const _SectionLabel('FOLDERS'),
-        for (final r in folders) _RootRow(root: r, scanning: scanning),
-      ],
-      if (drives.isNotEmpty) ...[
-        if (folders.isNotEmpty) const SizedBox(height: 10),
-        const _SectionLabel('DRIVES'),
-        for (final r in drives) _RootRow(root: r, scanning: scanning),
-      ],
+      const _SectionLabel('FILE TYPES'),
+      for (final t in types) _TypeRow(type: t, scanning: scanning),
     ]);
   }
 }
@@ -381,27 +366,34 @@ class _SectionLabel extends StatelessWidget {
       );
 }
 
-class _RootRow extends StatelessWidget {
-  const _RootRow({required this.root, required this.scanning, this.compact = false});
-  final RootProgress root;
+class _TypeRow extends StatelessWidget {
+  const _TypeRow({required this.type, required this.scanning, this.compact = false});
+  final TypeProgress type;
   final bool scanning;
 
-  /// A grid tile: no outer margin, one line of detail (the full text is in the tooltip).
+  /// A grid tile: no outer margin.
   final bool compact;
 
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
-    final r = root;
-    final done = !scanning && r.analysed >= r.total;
-    final percent = (r.fraction * 100).floor();
+    final t = type;
+    final kind = kindForExt(t.ext);
+    // Videos take minutes each: the background reading after this run handles them.
+    final later = !scanning && t.total == 0 && t.background > 0;
+    final done = !scanning && t.ready;
+    final percent = (t.fraction * 100).floor();
     final detail = scanning
-        ? '${formatCount(r.files)} ${r.files == 1 ? 'file' : 'files'} found'
-        : '${formatCount(r.analysed)} of ${formatCount(r.total)} files analysed'
-            '${r.background > 0 ? '  ·  ${formatCount(r.background)} images & videos next' : ''}';
+        ? '${formatCount(t.files)} ${t.files == 1 ? 'file' : 'files'} found'
+        : later
+            ? '${formatCount(t.background)} · analysed in the background'
+            : done
+                ? '${formatCount(t.total)} ${t.total == 1 ? 'file' : 'files'} · ready to search'
+                : '${formatCount(t.analysed)} of ${formatCount(t.total)} analysed';
     final small = tt.labelSmall?.copyWith(
-      color: cs.onSurfaceVariant,
+      color: done ? _green : cs.onSurfaceVariant,
+      fontWeight: done ? FontWeight.w600 : null,
       fontFeatures: const [FontFeature.tabularFigures()],
     );
     final tile = Container(
@@ -413,29 +405,18 @@ class _RootRow extends StatelessWidget {
         border: Border.all(color: done ? _green.withValues(alpha: 0.45) : cs.outlineVariant),
       ),
       child: Row(children: [
-        Icon(
-          done
-              ? Icons.check_circle_rounded
-              : r.drive
-                  ? Icons.storage_rounded
-                  : Icons.folder_outlined,
-          size: 20,
-          color: done ? _green : _brand,
-        ),
+        Icon(done ? Icons.check_circle_rounded : kind.icon, size: 20, color: done ? _green : kind.color),
         const SizedBox(width: 10),
         Expanded(
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             Row(children: [
               Expanded(
-                child: Tooltip(
-                  message: compact ? '' : r.path,
-                  child: Text(r.label,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: tt.labelLarge?.copyWith(fontWeight: FontWeight.w700)),
-                ),
+                child: Text(typeLabel(t.ext),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: tt.labelLarge?.copyWith(fontWeight: FontWeight.w700)),
               ),
-              if (!scanning)
+              if (!scanning && !later)
                 Text('$percent%',
                     style: tt.labelLarge?.copyWith(
                       fontWeight: FontWeight.w800,
@@ -447,40 +428,31 @@ class _RootRow extends StatelessWidget {
             ClipRRect(
               borderRadius: BorderRadius.circular(3),
               child: LinearProgressIndicator(
-                value: scanning ? null : r.fraction,
+                value: scanning ? null : (later ? 0 : t.fraction),
                 minHeight: 5,
                 backgroundColor: cs.surfaceContainerHigh,
                 color: done ? _green : _brand,
               ),
             ),
             const SizedBox(height: 5),
-            if (compact)
-              // One tidy line: files analysed, and images & videos waiting as an icon count.
-              Row(children: [
-                Expanded(
-                  child: Text(
-                    scanning
-                        ? '${formatCount(r.files)} ${r.files == 1 ? 'file' : 'files'} found'
-                        : '${formatCount(r.analysed)} of ${formatCount(r.total)} analysed',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: small,
-                  ),
-                ),
-                if (!scanning && r.background > 0) ...[
-                  Icon(Icons.perm_media_outlined, size: 12, color: cs.onSurfaceVariant),
-                  const SizedBox(width: 3),
-                  Text(formatCount(r.background), style: small),
-                ],
-              ])
-            else
-              Text(detail, maxLines: 2, overflow: TextOverflow.ellipsis, style: small),
+            Text(detail, maxLines: 1, overflow: TextOverflow.ellipsis, style: small),
           ]),
         ),
       ]),
     );
-    return compact ? Tooltip(message: '${r.path}\n$detail', child: tile) : tile;
+    return Tooltip(message: '${typeLabel(t.ext)} files\n$detail', child: tile);
   }
+}
+
+/// Share of every type's files analysed, 0–1 (falls back to the folder counts).
+double _typesFraction(IndexProgress p) {
+  if (p.types.isEmpty) return p.rootsFraction;
+  var total = 0, done = 0;
+  for (final t in p.types) {
+    total += t.total;
+    done += math.min(t.analysed, t.total);
+  }
+  return total == 0 ? 1 : (done / total).clamp(0.0, 1.0);
 }
 
 /// Gradient progress ring.
@@ -589,7 +561,7 @@ class _Steps extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    const labels = ['Scan', 'Read documents', 'Ready'];
+    const labels = ['Scan', 'Analyse by type', 'Ready'];
     final children = <Widget>[];
     for (var i = 0; i < labels.length; i++) {
       if (i > 0) {
@@ -750,13 +722,13 @@ class _DoneBody extends StatefulWidget {
   const _DoneBody({
     required this.summary,
     required this.onContinue,
-    this.roots = const [],
+    this.types = const [],
     this.previous,
     this.wide = false,
   });
   final bool wide;
   final IndexSummary summary;
-  final List<RootProgress> roots;
+  final List<TypeProgress> types;
   final TimingSnapshot? previous;
   final VoidCallback onContinue;
 
@@ -799,15 +771,15 @@ class _DoneBodyState extends State<_DoneBody> {
     final previous = widget.previous;
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
-    final roots = widget.roots;
+    final types = widget.types;
     return _Split(
       key: const ValueKey('done'),
       wide: widget.wide,
       right: widget.wide
-          ? _RootPanel(roots: roots, scanning: false, fraction: 1)
-          : roots.isEmpty
+          ? _TypePanel(types: types, scanning: false, fraction: 1)
+          : types.isEmpty
               ? null
-              : _RootList(roots: roots, scanning: false),
+              : _TypeList(types: types, scanning: false),
       footer: Column(children: [
         _TimerCard(indexTime: summary.elapsed, previous: previous),
         const SizedBox(height: 20),
@@ -846,12 +818,12 @@ class _DoneBodyState extends State<_DoneBody> {
         const SizedBox(height: 20),
         Text('Ready to search', style: tt.headlineSmall?.copyWith(fontWeight: FontWeight.w800, letterSpacing: -0.4)),
         const SizedBox(height: 6),
-        Text('Every folder and drive analysed in ${formatSeconds(summary.elapsed)}',
+        Text('Every file type analysed in ${formatSeconds(summary.elapsed)}',
             textAlign: TextAlign.center, style: tt.bodyMedium?.copyWith(color: cs.onSurfaceVariant)),
         if (summary.deferred + summary.remaining > 0) ...[
           const SizedBox(height: 4),
           Text(
-            '${formatCount(summary.deferred + summary.remaining)} images & videos are read next, in the background',
+            '${formatCount(summary.deferred + summary.remaining)} videos are analysed next, in the background',
             textAlign: TextAlign.center,
             style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
           ),
@@ -868,7 +840,7 @@ class _DoneBodyState extends State<_DoneBody> {
           childAspectRatio: 2.3,
           children: [
             _SummaryTile(Icons.search_rounded, formatCount(summary.found), 'Files searchable'),
-            _SummaryTile(Icons.menu_book_outlined, formatCount(summary.analysed), 'Documents read'),
+            _SummaryTile(Icons.menu_book_outlined, formatCount(summary.analysed), 'Files analysed'),
             _SummaryTile(Icons.speed_rounded, summary.filesPerSecond.toStringAsFixed(0), 'Files per second'),
             _SummaryTile(Icons.timer_outlined, formatSeconds(summary.elapsed), 'Indexing time'),
           ],

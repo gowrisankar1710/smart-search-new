@@ -25,12 +25,24 @@ void showSettingsSheet(BuildContext context, AppController c) {
   );
 }
 
-/// Opens a full-screen analysis that reads every file; it returns to Search only once
-/// everything is read (no back button meanwhile). Returning to Search restarts
-/// its "time until search" clock.
+/// Opens a full-screen analysis, file type by file type. It returns to Search as soon as
+/// the first type is fully analysed; the other types go on in the
+/// background (no back button meanwhile). Returning to Search restarts its "time until
+/// search" clock.
 Future<void> openAnalysis(BuildContext context, AppController c, {List<ScanRoot>? only}) async {
   final previous = c.timing;
-  await Navigator.of(context).push(MaterialPageRoute<void>(
+  final navigator = Navigator.of(context);
+  Route<void>? route;
+  final sub = c.typeReady.listen((t) {
+    final r = route;
+    if (r == null || !r.isActive) return;
+    if (r.isCurrent) {
+      navigator.pop();
+    } else {
+      navigator.removeRoute(r); // completes the push below too
+    }
+  });
+  await navigator.push(route = MaterialPageRoute<void>(
     builder: (ctx) => Scaffold(
       appBar: AppBar(title: const Text('Analysing'), automaticallyImplyLeading: false),
       body: SafeArea(
@@ -45,6 +57,7 @@ Future<void> openAnalysis(BuildContext context, AppController c, {List<ScanRoot>
       ),
     ),
   ));
+  await sub.cancel();
   c.enterSearchScreen();
 }
 

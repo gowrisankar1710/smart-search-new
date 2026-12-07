@@ -5,11 +5,11 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../app_controller.dart';
+import '../core/file_types.dart';
 import '../services/locations.dart';
 import '../services/recent_searches.dart';
 import '../services/search_engine.dart';
 import 'detail_panel.dart';
-import 'capabilities_grid.dart';
 import 'category_status.dart';
 import 'format.dart';
 import 'result_tile.dart';
@@ -29,7 +29,7 @@ class _HomeScreenState extends State<HomeScreen> {
   final _query = TextEditingController();
   final _focus = FocusNode();
   Timer? _debounce;
-  ResultFilter _filter = ResultFilter.all;
+  int _readyCount = 0; // file types ready at the last search – more ready: search again
   String? _under; // limit to one location
   String? _selected; // path of the result shown in the right panel
   SearchResult _result = SearchResult.empty;
@@ -44,7 +44,9 @@ class _HomeScreenState extends State<HomeScreen> {
     c.addListener(_onController);
     // Start the "time until search" clock once the screen is on display.
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) c.enterSearchScreen();
+      if (!mounted) return;
+      c.enterSearchScreen();
+      _focus.requestFocus();
     });
   }
 
@@ -60,9 +62,14 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   void _onController() {
-    if (c.revision != _seenRevision) {
+    // Another file type finished: its files join open searches.
+    final ready = c.searchableTypes.length;
+    final moreReady = ready != _readyCount;
+    if (c.revision != _seenRevision || moreReady) {
       _seenRevision = c.revision;
+      _readyCount = ready;
       if (_query.text.trim().isNotEmpty) _scheduleRefresh();
+      if (moreReady) setState(() {}); // ✓ marks
     }
   }
 
@@ -128,10 +135,12 @@ class _HomeScreenState extends State<HomeScreen> {
       setState(() => _searching = true);
       if (_query.text.trim().isNotEmpty) c.searchBegan();
     }
+    final searchable = c.searchableTypes;
+    _readyCount = searchable.length;
     final r = await c.engine.findAsync(
       _query.text,
-      kinds: _filter.kinds,
       under: _under,
+      exts: searchable, // types still being analysed are left out until they are ready
       cancelled: () => !mounted || gen != _gen,
       onPartial: quiet ? null : show,
     );
@@ -173,20 +182,19 @@ class _HomeScreenState extends State<HomeScreen> {
     _focus.requestFocus();
   }
 
-  void _setFilter(ResultFilter f) {
-    setState(() => _filter = f);
-    _search();
-  }
-
   void _setLocation(String? path) {
     setState(() => _under = path);
     _search();
   }
 
-  int _countFor(ResultFilter f) {
-    final kinds = f.kinds;
-    if (kinds == null) return _result.allKinds;
-    return kinds.fold(0, (sum, k) => sum + (_result.kindCounts[k] ?? 0));
+  /// The search box says what can be searched, in one short line: the file types marked
+  /// ✓ (fully analysed), counted – not named one by one. The count rises as types finish.
+  String _hint() {
+    final ready = c.fileTypes().where((t) => t.ready).length;
+    if (ready == 0) return 'Analysing your files – search opens up type by type';
+    return ready == 1
+        ? 'Search the file type marked ✓ – names and the text inside'
+        : 'Search the $ready file types marked ✓ – names and the text inside';
   }
 
   SearchHit? get _selectedHit {
@@ -213,16 +221,20 @@ class _HomeScreenState extends State<HomeScreen> {
                   width: 240,
                   child: _Sidebar(
                     controller: c,
-                    filter: _filter,
                     under: _under,
-                    countFor: hasQuery ? _countFor : null,
-                    onFilter: _setFilter,
                     onLocation: _setLocation,
                   ),
                 ),
               Expanded(child: _center(context, hasQuery, showSidebar, showDetails)),
               if (showDetails)
-                SizedBox(width: 340, child: DetailPanel(hit: _selectedHit, controller: c)),
+                SizedBox(
+                  width: 340,
+                  child: DetailPanel(
+                    hit: _selectedHit,
+                    controller: c,
+                    types: _PanelTypes(controller: c, counts: hasQuery ? _result.extCounts : null),
+                  ),
+                ),
             ]);
           }),
         ),
@@ -241,6 +253,7 @@ class _HomeScreenState extends State<HomeScreen> {
             Padding(
               padding: EdgeInsets.fromLTRB(24, showSidebar ? 28 : 4, 24, 0),
               child: _SearchField(
+                hint: _hint(),
                 controller: _query,
                 focus: _focus,
                 onChanged: _onChanged,
@@ -252,12 +265,11 @@ class _HomeScreenState extends State<HomeScreen> {
               ),
             ),
             _TimingStrip(controller: c),
-            // Idle, the "What you can search" cards show progress; while searching, one line.
             if (hasQuery) ReadingProgressCard(controller: c),
             CategoryLine(controller: c),
-            if (!showSidebar && hasQuery && _result.allKinds > 0) ...[
+            if (!showSidebar && hasQuery) ...[
               const SizedBox(height: 12),
-              _FilterChips(selected: _filter, countFor: _countFor, onSelected: _setFilter),
+              _TypeChipRow(controller: c, counts: _result.extCounts),
             ],
             if (hasQuery) _ResultSummary(result: _result, query: _query.text.trim(), searching: _searching),
             Expanded(
@@ -265,7 +277,6 @@ class _HomeScreenState extends State<HomeScreen> {
                   ? SingleChildScrollView(
                       child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
                         _RecentSearches(recent: c.recent, onUse: _useRecent),
-                        CapabilitiesGrid(controller: c),
                       ]),
                     )
                   : _result.hits.isEmpty
@@ -303,28 +314,17 @@ class _HomeScreenState extends State<HomeScreen> {
 class _Sidebar extends StatelessWidget {
   const _Sidebar({
     required this.controller,
-    required this.filter,
     required this.under,
-    required this.countFor,
-    required this.onFilter,
     required this.onLocation,
   });
   final AppController controller;
-  final ResultFilter filter;
   final String? under;
-  final int Function(ResultFilter)? countFor;
-  final ValueChanged<ResultFilter> onFilter;
   final ValueChanged<String?> onLocation;
 
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    final tt = Theme.of(context).textTheme;
     final c = controller;
-    // New files per category (green "N new" badge), from what the folder watcher saw.
-    final adds = c.recentAdds;
-    List<RecentAdd> newIn(ResultFilter f) =>
-        [for (final a in adds) if (f.kinds == null || f.kinds!.contains(a.kind)) a];
     return Container(
       decoration: BoxDecoration(
         color: cs.surfaceContainerLow,
@@ -342,18 +342,6 @@ class _Sidebar extends StatelessWidget {
           ),
           Expanded(
             child: ListView(padding: const EdgeInsets.symmetric(horizontal: 10), children: [
-              const _SideLabel('Browse'),
-              for (final f in ResultFilter.values)
-                _SideItem(
-                  icon: f.icon,
-                  label: f.label,
-                  count: countFor?.call(f),
-                  fresh: newIn(f),
-                  isRead: c.isRead,
-                  selected: f == filter,
-                  onTap: () => onFilter(f),
-                ),
-              const SizedBox(height: 14),
               const _SideLabel('Locations'),
               _SideItem(
                 icon: Icons.public_rounded,
@@ -407,31 +395,23 @@ class _SideItem extends StatelessWidget {
     required this.icon,
     required this.label,
     required this.onTap,
-    this.count,
-    this.fresh = const [],
-    this.isRead,
     this.selected = false,
     this.muted = false,
     this.tooltip,
   });
+
   final IconData icon;
   final String label;
-  final int? count;
-
-  /// Files of this category added in the last few minutes.
-  final List<RecentAdd> fresh;
-  final bool Function(String path)? isRead;
   final bool selected;
   final bool muted;
   final String? tooltip;
-  final VoidCallback onTap;
+  final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
     final fg = selected ? cs.primary : (muted ? cs.onSurfaceVariant : cs.onSurface);
-    final dim = count == 0;
     final item = Padding(
       padding: const EdgeInsets.only(bottom: 2),
       child: Material(
@@ -450,7 +430,7 @@ class _SideItem extends StatelessWidget {
                   )
                 : null,
             child: Row(children: [
-              Icon(icon, size: 18, color: dim ? fg.withValues(alpha: 0.4) : fg),
+              Icon(icon, size: 18, color: fg),
               const SizedBox(width: 10),
               Expanded(
                 child: Text(label,
@@ -458,64 +438,15 @@ class _SideItem extends StatelessWidget {
                     overflow: TextOverflow.ellipsis,
                     style: tt.bodyMedium?.copyWith(
                       fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
-                      color: dim ? fg.withValues(alpha: 0.45) : fg,
+                      color: fg,
                     )),
               ),
-              if (fresh.isNotEmpty) ...[
-                _NewBadge(fresh: fresh, isRead: isRead),
-                const SizedBox(width: 6),
-              ],
-              if (count != null && count! > 0)
-                Text(formatCount(count!),
-                    style: tt.labelSmall?.copyWith(
-                      color: selected ? cs.primary : cs.onSurfaceVariant,
-                      fontWeight: FontWeight.w600,
-                    )),
             ]),
           ),
         ),
       ),
     );
     return tooltip == null ? item : Tooltip(message: tooltip!, child: item);
-  }
-}
-
-/// Green "3 new" pill on a sidebar category. While a new file is still being read it
-/// shows a small spinner; the tooltip names each file and whether it's searchable yet.
-class _NewBadge extends StatelessWidget {
-  const _NewBadge({required this.fresh, required this.isRead});
-  final List<RecentAdd> fresh;
-  final bool Function(String path)? isRead;
-
-  static const _green = Brand.teal;
-
-  @override
-  Widget build(BuildContext context) {
-    final reading = isRead != null && fresh.any((a) => !isRead!(a.path));
-    final shown = fresh.take(8).toList();
-    final more = fresh.length - shown.length;
-    return Tooltip(
-      message: [
-        for (final a in shown) '${a.name}${isRead == null ? '' : (isRead!(a.path) ? ' · searchable' : ' · reading…')}',
-        if (more > 0) '+$more more',
-      ].join('\n'),
-      child: Container(
-        padding: const EdgeInsets.fromLTRB(6, 2, 7, 2),
-        decoration: BoxDecoration(
-          color: _green.withValues(alpha: 0.12),
-          borderRadius: BorderRadius.circular(99),
-        ),
-        child: Row(mainAxisSize: MainAxisSize.min, children: [
-          if (reading)
-            const SizedBox(width: 8, height: 8, child: CircularProgressIndicator(strokeWidth: 1.4, color: _green))
-          else
-            Container(width: 6, height: 6, decoration: const BoxDecoration(color: _green, shape: BoxShape.circle)),
-          const SizedBox(width: 4),
-          Text('${fresh.length} new',
-              style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: _green, height: 1.2)),
-        ]),
-      ),
-    );
   }
 }
 
@@ -616,12 +547,14 @@ class _CompactHeader extends StatelessWidget {
 
 class _SearchField extends StatelessWidget {
   const _SearchField({
+    required this.hint,
     required this.controller,
     required this.focus,
     required this.onChanged,
     required this.onSubmitted,
     required this.onClear,
   });
+  final String hint;
   final TextEditingController controller;
   final FocusNode focus;
   final ValueChanged<String> onChanged;
@@ -651,7 +584,8 @@ class _SearchField extends StatelessWidget {
         style: tt.titleMedium?.copyWith(fontWeight: FontWeight.w500),
         cursorWidth: 1.6,
         decoration: InputDecoration(
-          hintText: 'Search names, text inside files, or what a photo shows',
+          hintText: hint,
+          hintMaxLines: 1,
           hintStyle: tt.titleMedium?.copyWith(color: cs.onSurfaceVariant.withValues(alpha: 0.65)),
           prefixIcon: Padding(
             padding: const EdgeInsets.only(left: 16, right: 10),
@@ -759,35 +693,118 @@ class _TimingStripState extends State<_TimingStrip> {
   }
 }
 
-// ------------------------------------------------------------------ narrow-layout filters
+// ------------------------------------------------------------------ file types found
 
-class _FilterChips extends StatelessWidget {
-  const _FilterChips({required this.selected, required this.countFor, required this.onSelected});
-  final ResultFilter selected;
-  final int Function(ResultFilter) countFor;
-  final ValueChanged<ResultFilter> onSelected;
+/// ✓ for a file type that is fully analysed, an empty dimmed circle while it is analysed.
+class _TypeMark extends StatelessWidget {
+  const _TypeMark({required this.ready});
+  final bool ready;
+
+  @override
+  Widget build(BuildContext context) => ready
+      ? const Icon(Icons.check_circle_rounded, size: 16, color: Brand.teal)
+      : Icon(Icons.radio_button_unchecked_rounded,
+          size: 16, color: Theme.of(context).colorScheme.onSurfaceVariant.withValues(alpha: 0.45));
+}
+
+/// One file type found on this computer, as a plain row: icon, ".pdf", file count, and
+/// ✓ when fully analysed. Types still being analysed are dimmed with an empty circle.
+/// Nothing to click: the search covers every type marked ✓ by itself.
+class _TypeRow extends StatelessWidget {
+  const _TypeRow({required this.type, required this.count, this.compact = false});
+  final TypeCount type;
+  final int count;
+
+  /// A chip in a scrolling row (narrow windows) rather than a full-width line.
+  final bool compact;
 
   @override
   Widget build(BuildContext context) {
-    final visible = [
-      for (final f in ResultFilter.values)
-        if (f == ResultFilter.all || f == selected || countFor(f) > 0) f,
-    ];
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+    final t = type;
+    final row = Row(mainAxisSize: compact ? MainAxisSize.min : MainAxisSize.max, children: [
+      Icon(t.kind.icon, size: compact ? 16 : 18, color: t.kind.color),
+      SizedBox(width: compact ? 6 : 10),
+      if (compact)
+        Text(typeLabel(t.ext), style: tt.labelLarge?.copyWith(fontWeight: FontWeight.w700))
+      else
+        Expanded(
+          child: Text(typeLabel(t.ext),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: tt.bodyMedium?.copyWith(fontWeight: FontWeight.w500)),
+        ),
+      const SizedBox(width: 6),
+      if (count > 0)
+        Text(formatCount(count),
+            style: tt.labelSmall?.copyWith(color: cs.onSurfaceVariant, fontWeight: FontWeight.w600)),
+      const SizedBox(width: 6),
+      _TypeMark(ready: t.ready),
+    ]);
+    final body = compact
+        ? Container(
+            padding: const EdgeInsets.fromLTRB(10, 7, 10, 7),
+            decoration: BoxDecoration(
+              color: cs.surface,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: cs.outlineVariant),
+            ),
+            child: row,
+          )
+        : Padding(padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8), child: row);
+    return t.ready ? body : Opacity(opacity: 0.45, child: body);
+  }
+}
+
+/// Right-hand panel (where the tips were): every file type found on this computer, ✓ when
+/// fully analysed and searchable, dimmed while still being analysed. A plain list.
+class _PanelTypes extends StatelessWidget {
+  const _PanelTypes({required this.controller, required this.counts});
+  final AppController controller;
+
+  /// Matches per type while a search is open; otherwise files per type.
+  final Map<String, int>? counts;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+    final types = controller.fileTypes();
+    final counts = this.counts;
+    if (types.isEmpty) {
+      return Text('Finding files in every folder and drive…',
+          style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant));
+    }
+    final ready = types.where((t) => t.ready).length;
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      Padding(
+        padding: const EdgeInsets.only(bottom: 6),
+        child: Text('$ready of ${types.length} fully analysed',
+            style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant)),
+      ),
+      for (final t in types) _TypeRow(type: t, count: counts == null ? t.total : (counts[t.ext] ?? 0)),
+    ]);
+  }
+}
+
+/// Narrow windows (no right panel), while searching: the file types in one scrolling row.
+class _TypeChipRow extends StatelessWidget {
+  const _TypeChipRow({required this.controller, required this.counts});
+  final AppController controller;
+  final Map<String, int> counts;
+
+  @override
+  Widget build(BuildContext context) {
+    final types = controller.fileTypes();
     return SizedBox(
-      height: 34,
+      height: 36,
       child: ListView.separated(
         padding: const EdgeInsets.symmetric(horizontal: 24),
         scrollDirection: Axis.horizontal,
-        itemCount: visible.length,
+        itemCount: types.length,
         separatorBuilder: (_, __) => const SizedBox(width: 6),
-        itemBuilder: (_, i) {
-          final f = visible[i];
-          return ChoiceChip(
-            selected: f == selected,
-            onSelected: (_) => onSelected(f),
-            label: Text('${f.label}  ${formatCount(countFor(f))}'),
-          );
-        },
+        itemBuilder: (_, i) => _TypeRow(type: types[i], count: counts[types[i].ext] ?? 0, compact: true),
       ),
     );
   }

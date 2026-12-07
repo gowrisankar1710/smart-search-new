@@ -50,6 +50,37 @@ class RootProgress {
   double get fraction => total == 0 ? 1 : (analysed / total).clamp(0.0, 1.0);
 }
 
+/// How far one file type (extension: .pdf, .docx…) has got, across every folder and
+/// drive. Only files with something inside to read are counted.
+class TypeProgress {
+  const TypeProgress({
+    required this.ext,
+    required this.files,
+    required this.analysed,
+    required this.background,
+  });
+
+  /// Lower case, no dot; empty for files without an extension.
+  final String ext;
+
+  /// Files of this type found so far (exact).
+  final int files;
+
+  /// Files fully analysed: contents read, or found to hold nothing readable.
+  final int analysed;
+
+  /// Files left for the background reading after this run (videos).
+  final int background;
+
+  /// Files this run handles.
+  int get total => max(0, files - background);
+
+  double get fraction => total == 0 ? 1 : (analysed / total).clamp(0.0, 1.0);
+
+  /// Every file of this type this run handles is analysed (and there was at least one).
+  bool get ready => total > 0 && analysed >= total;
+}
+
 class IndexProgress {
   const IndexProgress({
     required this.phase,
@@ -71,6 +102,7 @@ class IndexProgress {
     this.videoTimeLeft,
     this.scanned = 0,
     this.roots = const [],
+    this.types = const [],
   });
   final IndexPhase phase;
   final int found;
@@ -105,6 +137,13 @@ class IndexProgress {
 
   /// Per folder / drive progress, in the order the roots were given.
   final List<RootProgress> roots;
+
+  /// Per file type progress: types with nothing left to read first, then the rest in
+  /// the order they are read (one type after another).
+  final List<TypeProgress> types;
+
+  /// File types whose every file this run handles is analysed.
+  int get typesReady => types.where((t) => t.ready).length;
 
   /// Files analysed so far across every root (exact).
   int get rootsAnalysed => roots.fold(0, (a, r) => a + r.analysed);
@@ -308,14 +347,25 @@ class Indexer {
     final rFiles = List.filled(roots.length, 0);
     final rDone = List.filled(roots.length, 0);
     final rBackground = List.filled(roots.length, 0);
+    // The same per file type (extension), for files with something inside to read.
+    final tFiles = <String, int>{};
+    final tDone = <String, int>{};
+    final tBackground = <String, int>{};
+    void bump(Map<String, int> m, String ext, [int n = 1]) => m[ext] = (m[ext] ?? 0) + n;
+    // Position of each type in the reading order, once the queues are built.
+    final typeRank = <String, int>{};
     bool leftForBackground(IndexedFile f) =>
         deferred.contains(f) || (!images && f.needsOcr) || (!readVideos && f.needsVideo);
     void countFile(int i, IndexedFile f) {
       rFiles[i]++;
+      final typed = f.status != IndexStatus.nameOnly;
+      if (typed) bump(tFiles, f.ext);
       if (!f.isPending) {
         rDone[i]++;
+        if (typed) bump(tDone, f.ext);
       } else if (leftForBackground(f)) {
         rBackground[i]++;
+        bump(tBackground, f.ext);
       }
     }
 
@@ -326,6 +376,9 @@ class Indexer {
       rFiles.fillRange(0, roots.length, 0);
       rDone.fillRange(0, roots.length, 0);
       rBackground.fillRange(0, roots.length, 0);
+      tFiles.clear();
+      tDone.clear();
+      tBackground.clear();
       for (final f in store.files.values) {
         final i = ownerOf(f.path);
         if (i >= 0) countFile(i, f);
@@ -335,11 +388,36 @@ class Indexer {
     /// [f] is finished (read, failed or nothing inside to read).
     void doneWith(IndexedFile f, [int n = 1]) {
       final i = ownerOf(f.path);
-      if (i >= 0) rDone[i] += n;
+      if (i < 0) return;
+      rDone[i] += n;
+      bump(tDone, f.ext, n);
     }
 
     var rootsStale = false;
     var lastRecount = DateTime(2000);
+
+    List<TypeProgress> typeSnapshot() {
+      final out = [
+        for (final e in tFiles.entries)
+          if (e.value > 0)
+            TypeProgress(
+              ext: e.key,
+              files: e.value,
+              analysed: min(e.value, tDone[e.key] ?? 0),
+              background: tBackground[e.key] ?? 0,
+            ),
+      ];
+      // Types with nothing to read this run first (most files first), then the rest in
+      // reading order.
+      out.sort((a, b) {
+        final ra = typeRank[a.ext], rb = typeRank[b.ext];
+        if (ra == null && rb == null) return b.files.compareTo(a.files);
+        if (ra == null) return -1;
+        if (rb == null) return 1;
+        return ra.compareTo(rb);
+      });
+      return out;
+    }
 
     List<RootProgress> rootSnapshot() => [
           for (var i = 0; i < roots.length; i++)
@@ -407,6 +485,7 @@ class Indexer {
         videoTimeLeft: videoTimeLeft,
         scanned: scanned,
         roots: rootSnapshot(),
+        types: typeSnapshot(),
       ));
     }
 
@@ -504,6 +583,19 @@ class Indexer {
           if (deferred.add(f)) pending--;
           return true;
         });
+        // One file type after another, so each type is complete – and searchable in full
+        // – as early as possible, instead of every type finishing near the end.
+        final (textByType, textTypes) = groupByType(textQ, (f) => f.ext, units);
+        textQ
+          ..clear()
+          ..addAll(textByType);
+        void rankTypes(Iterable<String> exts) {
+          for (final e in exts) {
+            typeRank.putIfAbsent(e, () => typeRank.length);
+          }
+        }
+
+        rankTypes(textTypes);
 
         final ocrOk = await ocr.isAvailable();
         bool ocrSized(IndexedFile f) => f.size <= 30 * 1024 * 1024;
@@ -535,6 +627,11 @@ class Indexer {
           }
         }
         ocrQ.sort(bySize);
+        final (ocrByType, ocrTypes) = groupByType(ocrQ, (f) => f.ext, (f) => f.size.toDouble());
+        ocrQ
+          ..clear()
+          ..addAll(ocrByType);
+        rankTypes(ocrTypes);
         final pdfOcr = ocrOk && ocr.readsPdf;
         if (!readVideos) pending -= store.files.values.where((f) => f.needsVideo).length;
         recountRoots();
@@ -547,6 +644,8 @@ class Indexer {
         final live = deadline == null;
         var busy = 0;
         bool keepWaiting() => live && busy > 0 && !_cancelled;
+
+        var oi = 0; // OCR queue position
 
         // Live speed model, refined after every batch.
         var unitsPerSecPerWorker = 3.0 * 1024 * 1024;
@@ -624,9 +723,13 @@ class Indexer {
                   if (!images || tooBig(f, ocr: true)) {
                     deferred.add(f); // the background run reads its pages
                     final i = ownerOf(f.path);
-                    if (i >= 0) rBackground[i]++;
+                    if (i >= 0) {
+                      rBackground[i]++;
+                      bump(tBackground, f.ext);
+                    }
                   } else {
-                    ocrQ.add(f);
+                    // Next in line for OCR: PDFs are only complete once its pages are read.
+                    ocrQ.insert(min(oi, ocrQ.length), f);
                     pending++;
                   }
                   finished = false; // counted when its pages are read
@@ -652,7 +755,6 @@ class Indexer {
           }
         }
 
-        var oi = 0;
         Future<void> ocrLane() async {
           while (!timeUp()) {
             if (oi >= ocrQ.length) {
@@ -703,8 +805,10 @@ class Indexer {
         // Videos: background runs only – one can take minutes. Runs that leave them out
         // don't count them as left to read; they stay queued for the next run.
         final videoQ = readVideos
-            ? (store.files.values.where((f) => f.needsVideo).toList()..sort(bySize))
+            ? groupByType(store.files.values.where((f) => f.needsVideo).toList()..sort(bySize), (f) => f.ext,
+                (f) => f.size.toDouble()).$1
             : <IndexedFile>[];
+        rankTypes(videoQ.map((f) => f.ext));
         videosLeft = videoQ.length;
         var vi = 0;
         var videoLanes = 0;
@@ -809,6 +913,7 @@ class Indexer {
           _enqueue = (f) {
             if (timeUp()) return false;
             rootsStale = true; // new or changed: the folder counts are redone shortly
+            typeRank.putIfAbsent(f.ext, () => typeRank.length);
             if (tooBig(f, ocr: f.needsOcr)) return false; // the background run after this reads it
             if (!images && f.needsOcr) return false; // documents-only run: the next one reads it
             if (f.needsVideo) {
