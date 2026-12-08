@@ -1,3 +1,4 @@
+import 'dart:math';
 import 'dart:async';
 import 'dart:io';
 
@@ -27,8 +28,18 @@ class HomeScreen extends StatefulWidget {
 
 class _HomeScreenState extends State<HomeScreen> {
   final _query = TextEditingController();
-  final _focus = FocusNode();
-  Timer? _debounce;
+  late final _focus = FocusNode(onKeyEvent: _onKey);
+
+  /// Keywords added with Enter; the search runs on all of them together (files holding
+  /// every keyword) when Enter is pressed again on the empty box – a double Enter.
+  final List<String> _keywords = [];
+
+  /// The query whose results are on screen: the keywords as last searched.
+  String _active = '';
+
+  /// The keywords of [_active]. Two or more search file names only (all of them, any order).
+  List<String> _activeKeywords = const [];
+  List<String>? get _nameKeywords => _activeKeywords.length >= 2 ? _activeKeywords : null;
   int _readyCount = 0; // file types ready at the last search – more ready: search again
   String? _under; // limit to one location
   String? _selected; // path of the result shown in the right panel
@@ -53,7 +64,6 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   void dispose() {
     c.removeListener(_onController);
-    _debounce?.cancel();
     _refresh?.cancel();
     _remember?.cancel();
     _query.dispose();
@@ -68,7 +78,7 @@ class _HomeScreenState extends State<HomeScreen> {
     if (c.revision != _seenRevision || moreReady) {
       _seenRevision = c.revision;
       _readyCount = ready;
-      if (_query.text.trim().isNotEmpty) _scheduleRefresh();
+      if (_active.isNotEmpty) _scheduleRefresh();
       if (moreReady) setState(() {}); // ✓ marks
     }
   }
@@ -82,34 +92,70 @@ class _HomeScreenState extends State<HomeScreen> {
   void _scheduleRefresh() {
     _refresh ??= Timer(_refreshGap, () {
       _refresh = null;
-      if (!mounted || _query.text.trim().isEmpty) return;
-      // Typing or a search still running: that search sees the new files anyway.
-      if ((_debounce?.isActive ?? false) || _searching) return _scheduleRefresh();
+      if (!mounted || _active.isEmpty) return;
+      // A search still running sees the new files anyway.
+      if (_searching) return _scheduleRefresh();
       _search(quiet: true);
     });
   }
 
-  void _onChanged(String _) {
-    setState(() {});
-    _refresh?.cancel();
-    _refresh = null;
-    _debounce?.cancel();
-    _remember?.cancel();
-    _debounce = Timer(const Duration(milliseconds: 160), _search);
+  /// Typing only edits the keyword being written; nothing is searched until Enter twice.
+  void _onChanged(String _) => setState(() {});
+
+  /// Enter with a word typed: the word joins the keyword list (no search). Enter on the
+  /// empty box – the second Enter – searches every keyword. Nothing is ever opened from
+  /// here: a file opens only with its Open button.
+  void _onEnter() {
+    final word = _query.text.trim();
+    if (word.isNotEmpty) {
+      _query.clear();
+      setState(() {
+        if (!_keywords.any((k) => k.toLowerCase() == word.toLowerCase())) _keywords.add(word);
+      });
+    } else if (_keywords.isNotEmpty) {
+      _active = _keywords.join(' ');
+      _activeKeywords = List.of(_keywords);
+      _search();
+      _rememberQuery();
+    }
+    _focus.requestFocus();
   }
 
-  /// A search counts as made once the user presses Enter, picks a result, or stops
-  /// typing on a query that found something – not on every keystroke.
+  /// Backspace on the empty box takes back the last keyword.
+  KeyEventResult _onKey(FocusNode _, KeyEvent e) {
+    if (e is! KeyUpEvent &&
+        e.logicalKey == LogicalKeyboardKey.backspace &&
+        _query.text.isEmpty &&
+        _keywords.isNotEmpty) {
+      _removeKeyword(_keywords.length - 1);
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
+  /// Removing a keyword does not search either; with none left the results go too.
+  void _removeKeyword(int i) {
+    setState(() => _keywords.removeAt(i));
+    if (_keywords.isEmpty && _query.text.trim().isEmpty) _clear();
+    _focus.requestFocus();
+  }
+
+  /// A search counts as made once it is run with Enter or picked from recent searches.
   Timer? _remember;
   void _rememberQuery() {
     _remember?.cancel();
-    final q = _query.text.trim();
-    if (q.isNotEmpty) c.recent.add(q);
+    if (_active.isNotEmpty) c.recent.add(_active);
   }
 
   void _useRecent(String q) {
-    _query.value = TextEditingValue(text: q, selection: TextSelection.collapsed(offset: q.length));
-    setState(() {});
+    _query.clear();
+    setState(() {
+      _keywords
+        ..clear()
+        ..addAll(q.split(RegExp(r'\s+')).where((w) => w.isNotEmpty));
+      _active = _keywords.join(' ');
+      _activeKeywords = List.of(_keywords);
+    });
     _search();
     c.recent.add(q);
     _focus.requestFocus();
@@ -133,12 +179,13 @@ class _HomeScreenState extends State<HomeScreen> {
 
     if (!quiet) {
       setState(() => _searching = true);
-      if (_query.text.trim().isNotEmpty) c.searchBegan();
+      if (_active.isNotEmpty) c.searchBegan();
     }
     final searchable = c.searchableTypes;
     _readyCount = searchable.length;
     final r = await c.engine.findAsync(
-      _query.text,
+      _active,
+      keywords: _nameKeywords,
       under: _under,
       exts: searchable, // types still being analysed are left out until they are ready
       cancelled: () => !mounted || gen != _gen,
@@ -151,13 +198,7 @@ class _HomeScreenState extends State<HomeScreen> {
     }
     show(r);
     setState(() => _searching = false);
-    if (_query.text.trim().isNotEmpty) c.searchFinished(r.took);
-    if (r.hits.isNotEmpty) {
-      _remember?.cancel();
-      _remember = Timer(const Duration(seconds: 2), () {
-        if (mounted && gen == _gen) _rememberQuery();
-      });
-    }
+    if (_active.isNotEmpty) c.searchFinished(r.took);
   }
 
   static bool _sameHits(SearchResult a, SearchResult b) {
@@ -175,6 +216,9 @@ class _HomeScreenState extends State<HomeScreen> {
     _query.clear();
     _gen++;
     setState(() {
+      _keywords.clear();
+      _active = '';
+      _activeKeywords = const [];
       _searching = false;
       _result = SearchResult.empty;
       _selected = null;
@@ -184,17 +228,20 @@ class _HomeScreenState extends State<HomeScreen> {
 
   void _setLocation(String? path) {
     setState(() => _under = path);
-    _search();
+    if (_active.isNotEmpty) _search();
   }
 
   /// The search box says what can be searched, in one short line: the file types marked
   /// ✓ (fully analysed), counted – not named one by one. The count rises as types finish.
   String _hint() {
+    if (_keywords.isNotEmpty) {
+      return _keywords.join(' ') == _active ? 'Add a keyword' : 'Add a keyword · Enter to search';
+    }
     final ready = c.searchableTypes.length;
     if (ready == 0) return 'Analysing your files – search opens up type by type';
     return ready == 1
-        ? 'Search the file type marked ✓ – names and the text inside'
-        : 'Search the $ready file types marked ✓ – names and the text inside';
+        ? 'Type a keyword + Enter · Enter twice searches the type marked ✓'
+        : 'Type a keyword + Enter · Enter twice searches the $ready types marked ✓';
   }
 
   // The type lists are built again only when the types change – not on every keystroke
@@ -227,7 +274,7 @@ class _HomeScreenState extends State<HomeScreen> {
             _syncTypeWidgets();
             final showSidebar = box.maxWidth >= 760;
             final showDetails = box.maxWidth >= 1100;
-            final hasQuery = _query.text.trim().isNotEmpty;
+            final hasQuery = _active.isNotEmpty;
             return Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
               if (showSidebar)
                 SizedBox(
@@ -270,11 +317,10 @@ class _HomeScreenState extends State<HomeScreen> {
                 controller: _query,
                 focus: _focus,
                 onChanged: _onChanged,
-                onSubmitted: () {
-                  _rememberQuery();
-                  if (_result.hits.isNotEmpty) openHit(context, _result.hits.first);
-                },
+                onSubmitted: _onEnter,
                 onClear: _clear,
+                keywords: _keywords,
+                onRemoveKeyword: _removeKeyword,
               ),
             ),
             _TimingStrip(controller: c),
@@ -284,7 +330,7 @@ class _HomeScreenState extends State<HomeScreen> {
               const SizedBox(height: 12),
               _typeChips,
             ],
-            if (hasQuery) _ResultSummary(result: _result, query: _query.text.trim(), searching: _searching),
+            if (hasQuery) _ResultSummary(result: _result, query: _active, nameKeywords: _nameKeywords, searching: _searching),
             Expanded(
               child: !hasQuery
                   ? SingleChildScrollView(
@@ -295,7 +341,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   : _result.hits.isEmpty
                       ? (_searching
                           ? const Center(child: SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2)))
-                          : _NoResults(query: _query.text.trim(), pending: c.showReading ? stats.pending : 0))
+                          : _NoResults(query: _active, pending: c.showReading ? stats.pending : 0))
                       : ListView.builder(
                           padding: const EdgeInsets.fromLTRB(24, 2, 24, 24),
                           itemCount: _result.hits.length,
@@ -304,13 +350,12 @@ class _HomeScreenState extends State<HomeScreen> {
                             return ResultTile(
                               key: ValueKey(h.file.path),
                               hit: h,
-                              selected: showDetails && h.file.path == _selected,
-                              onSelect: showDetails
-                                  ? () {
-                                      _rememberQuery();
-                                      setState(() => _selected = h.file.path);
-                                    }
-                                  : null,
+                              selected: h.file.path == _selected,
+                              // Selecting shows the details; only the Open button opens.
+                              onSelect: () {
+                                _rememberQuery();
+                                setState(() => _selected = h.file.path);
+                              },
                             );
                           },
                         ),
@@ -566,7 +611,11 @@ class _SearchField extends StatelessWidget {
     required this.onChanged,
     required this.onSubmitted,
     required this.onClear,
+    required this.keywords,
+    required this.onRemoveKeyword,
   });
+  final List<String> keywords;
+  final ValueChanged<int> onRemoveKeyword;
   final String hint;
   final TextEditingController controller;
   final FocusNode focus;
@@ -582,7 +631,7 @@ class _SearchField extends StatelessWidget {
       borderRadius: BorderRadius.circular(14),
       borderSide: BorderSide(color: cs.outlineVariant),
     );
-    return DecoratedBox(
+    return LayoutBuilder(builder: (context, box) => DecoratedBox(
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(14),
         boxShadow: [BoxShadow(color: Brand.blue.withValues(alpha: 0.06), blurRadius: 18, offset: const Offset(0, 6))],
@@ -594,18 +643,51 @@ class _SearchField extends StatelessWidget {
         textInputAction: TextInputAction.search,
         onChanged: onChanged,
         onSubmitted: (_) => onSubmitted(),
+        onEditingComplete: () {}, // keep focus after Enter: keywords are added one by one
         style: tt.titleMedium?.copyWith(fontWeight: FontWeight.w500),
         cursorWidth: 1.6,
         decoration: InputDecoration(
           hintText: hint,
           hintMaxLines: 1,
           hintStyle: tt.titleMedium?.copyWith(color: cs.onSurfaceVariant.withValues(alpha: 0.65)),
+          // The keywords added so far sit in the box, before the one being typed.
           prefixIcon: Padding(
-            padding: const EdgeInsets.only(left: 16, right: 10),
-            child: Icon(Icons.search_rounded, color: cs.primary),
+            padding: const EdgeInsets.only(left: 16, right: 8),
+            child: Row(mainAxisSize: MainAxisSize.min, children: [
+              Icon(Icons.search_rounded, color: cs.primary),
+              const SizedBox(width: 2),
+              if (keywords.isNotEmpty)
+                ConstrainedBox(
+                  // Room is kept for typing (icons + ~160 px); older keywords scroll
+                  // away to the left.
+                  constraints: BoxConstraints(maxWidth: max(0, min(box.maxWidth * 0.6, box.maxWidth - 260))),
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    reverse: true,
+                    child: Row(mainAxisSize: MainAxisSize.min, children: [
+                      for (var i = 0; i < keywords.length; i++)
+                        Padding(
+                          padding: const EdgeInsets.only(left: 6),
+                          child: InputChip(
+                            label: Text(keywords[i]),
+                            onDeleted: () => onRemoveKeyword(i),
+                            deleteButtonTooltipMessage: 'Remove',
+                            visualDensity: VisualDensity.compact,
+                            materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            labelStyle: tt.bodyMedium?.copyWith(fontWeight: FontWeight.w500),
+                            backgroundColor: cs.primary.withValues(alpha: 0.08),
+                            side: BorderSide.none,
+                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                          ),
+                        ),
+                    ]),
+                  ),
+                ),
+              const SizedBox(width: 8),
+            ]),
           ),
           prefixIconConstraints: const BoxConstraints(minWidth: 0, minHeight: 0),
-          suffixIcon: controller.text.isNotEmpty
+          suffixIcon: controller.text.isNotEmpty || keywords.isNotEmpty
               ? IconButton(
                   tooltip: 'Clear (Esc)',
                   icon: Icon(Icons.close_rounded, size: 20, color: cs.onSurfaceVariant),
@@ -620,7 +702,7 @@ class _SearchField extends StatelessWidget {
           focusedBorder: border.copyWith(borderSide: BorderSide(color: cs.primary, width: 1.5)),
         ),
       ),
-    );
+    ));
   }
 }
 
@@ -817,7 +899,8 @@ class _TypeChipRow extends StatelessWidget {
 }
 
 class _ResultSummary extends StatelessWidget {
-  const _ResultSummary({required this.result, required this.query, required this.searching});
+  const _ResultSummary({required this.result, required this.query, this.nameKeywords, required this.searching});
+  final List<String>? nameKeywords;
   final SearchResult result;
   final String query;
   final bool searching;
@@ -844,7 +927,16 @@ class _ResultSummary extends StatelessWidget {
           child: Text.rich(
             TextSpan(
               style: style,
-              children: result.exact
+              children: nameKeywords != null
+                  ? [
+                      TextSpan(text: '$n $files', style: strong),
+                      const TextSpan(text: ' named with '),
+                      for (var i = 0; i < nameKeywords!.length; i++) ...[
+                        if (i > 0) const TextSpan(text: ' + '),
+                        TextSpan(text: '“${nameKeywords![i]}”', style: strong),
+                      ],
+                    ]
+                  : result.exact
                   ? [
                       TextSpan(text: '$n $files', style: strong),
                       const TextSpan(text: ' contain '),

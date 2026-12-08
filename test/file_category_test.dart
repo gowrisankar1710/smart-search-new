@@ -10,7 +10,8 @@ void main() {
     expect(categoryOf('png'), FileCategory.images);
     expect(categoryOf('mp4'), FileCategory.videos);
     expect(categoryOf('mov'), FileCategory.videos);
-    expect(categoryOf('zip'), isNull); // known by name only
+    expect(categoryOf('zip'), FileCategory.documents); // the list of files inside is read
+    expect(categoryOf('7z'), isNull); // known by name only
     expect(categoryOf('mp3'), isNull);
   });
 }

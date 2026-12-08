@@ -1,6 +1,7 @@
 import 'package:path/path.dart' as p;
 
 import 'file_types.dart';
+import 'text_tools.dart';
 
 enum IndexStatus { pending, indexed, nameOnly, failed }
 
@@ -60,6 +61,7 @@ class IndexedFile {
   String _content;
   String? _lower;
   String? _nameLower;
+  String? _nameKey;
 
   String get content => _content;
   set content(String v) {
@@ -105,6 +107,9 @@ class IndexedFile {
   }
 
   String get nameLower => _nameLower ??= name.toLowerCase();
+
+  /// The name as keywords are matched against it – see [matchKey].
+  String get nameKey => _nameKey ??= matchKey(name);
 
   FileKind get kind => kindForExt(ext);
   String get folder => p.dirname(path);

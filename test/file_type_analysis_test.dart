@@ -95,7 +95,7 @@ void main() {
     // Videos are read by the background run; files with nothing inside aren't listed.
     expect(types['mp4']!.total, 0);
     expect(types['mp4']!.background, 1);
-    expect(types.containsKey('zip'), isFalse);
+    expect(types.containsKey('zip'), isTrue); // archives: the list of files inside is read
     for (final e in ['txt', 'md', 'json', 'png']) {
       expect(types[e]!.ready, isTrue, reason: e);
     }

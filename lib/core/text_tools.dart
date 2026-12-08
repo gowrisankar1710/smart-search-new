@@ -25,6 +25,10 @@ const stopWords = <String>{
 
 bool isDigits(String s) => _digits.hasMatch(s);
 
+/// Lower case with spaces and special characters removed ("SwiftUI _6_ Week" →
+/// "swiftui6week"): file names and keywords are compared in this form.
+String matchKey(String s) => s.toLowerCase().replaceAll(_splitter, '');
+
 String normalizeContent(String raw) {
   var s = raw.length > kMaxIndexedChars * 3 ? raw.substring(0, kMaxIndexedChars * 3) : raw;
   s = s.replaceAll(_ctrl, ' ').replaceAll(_spaces, ' ').replaceAll(_blankLines, '\n').trim();

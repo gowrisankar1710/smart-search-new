@@ -69,6 +69,9 @@ class TypeProgress {
   /// Files fully analysed: contents read, or found to hold nothing readable.
   final int analysed;
 
+  final int analysedWithVideo = 0;
+  double get fractionWithVideo => total == 0 ? 1 : (analysedWithVideo / total).clamp(0.0, 1.0);
+
   /// Files left for the background reading after this run (videos).
   final int background;
 
@@ -351,14 +354,17 @@ class Indexer {
     final tFiles = <String, int>{};
     final tDone = <String, int>{};
     final tBackground = <String, int>{};
-    void bump(Map<String, int> m, String ext, [int n = 1]) => m[ext] = (m[ext] ?? 0) + n;
+    void bump(Map<String, int> m, String ext, [int n = 1]) =>
+        m[ext] = (m[ext] ?? 0) + n;
     // Position of each type in the reading order, once the queues are built.
     final typeRank = <String, int>{};
     // When each type was first found: while scanning, new types are added at the end and
     // the others keep their place.
     final typeSeen = <String, int>{};
     bool leftForBackground(IndexedFile f) =>
-        deferred.contains(f) || (!images && f.needsOcr) || (!readVideos && f.needsVideo);
+        deferred.contains(f) ||
+        (!images && f.needsOcr) ||
+        (!readVideos && f.needsVideo);
     void countFile(int i, IndexedFile f) {
       rFiles[i]++;
       final typed = f.status != IndexStatus.nameOnly;
@@ -417,7 +423,8 @@ class Indexer {
       // the rest in reading order. Tiles never swap places as counts grow.
       out.sort((a, b) {
         final ra = typeRank[a.ext], rb = typeRank[b.ext];
-        if (ra == null && rb == null) return (typeSeen[a.ext] ?? 0).compareTo(typeSeen[b.ext] ?? 0);
+        if (ra == null && rb == null)
+          return (typeSeen[a.ext] ?? 0).compareTo(typeSeen[b.ext] ?? 0);
         if (ra == null) return -1;
         if (rb == null) return 1;
         return ra.compareTo(rb);
@@ -454,7 +461,8 @@ class Indexer {
         final done = analysed - videosDone;
         final rest = max(0, pending - videosLeft);
         paceSamples.add((ms, done));
-        while (paceSamples.length > 2 && ms - paceSamples.first.$1 > _rateWindow.inMilliseconds) {
+        while (paceSamples.length > 2 &&
+            ms - paceSamples.first.$1 > _rateWindow.inMilliseconds) {
           paceSamples.removeAt(0);
         }
         final (t0, n0) = paceSamples.first;
@@ -468,7 +476,8 @@ class Indexer {
         if (etaSecs != null) timeLeft = Duration(seconds: etaSecs!.round());
         final v = videoClock.elapsedMilliseconds;
         if (videoPath != null && videoFraction > 0.03 && v > 3000) {
-          videoTimeLeft = Duration(milliseconds: (v * (1 - videoFraction) / videoFraction).round());
+          videoTimeLeft = Duration(
+              milliseconds: (v * (1 - videoFraction) / videoFraction).round());
         }
       }
       onProgress(IndexProgress(
@@ -520,6 +529,14 @@ class Indexer {
             final owner = ownerOf(path);
             final old = store.files[path];
             if (old != null && old.size == size && old.modifiedMs == ms) {
+              // Indexes saved before archives were read knew .zip / .rar by name only.
+              if (old.status == IndexStatus.nameOnly &&
+                  listedArchiveExtensions.contains(old.ext) &&
+                  !old.isPending) {
+                old.status = IndexStatus.pending;
+                pending++;
+                store.dirty = true;
+              }
               if (owner >= 0) countFile(owner, old);
               continue;
             }
@@ -529,7 +546,9 @@ class Indexer {
               pending--;
             }
             final f = IndexedFile(path: path, size: size, modifiedMs: ms);
-            if (hasExtractableText(f.ext) || isOcrCandidate(f.ext) || isReadableVideo(f.ext, f.size)) {
+            if (hasExtractableText(f.ext) ||
+                isOcrCandidate(f.ext) ||
+                isReadableVideo(f.ext, f.size)) {
               pending++;
             } else {
               f.status = IndexStatus.nameOnly;
@@ -619,7 +638,8 @@ class Indexer {
         _willAnalyse = false;
         final ocrQ = <IndexedFile>[];
         // Documents-only run: images and scanned PDFs stay queued for the background.
-        if (!images) pending -= store.files.values.where((f) => f.needsOcr).length;
+        if (!images)
+          pending -= store.files.values.where((f) => f.needsOcr).length;
         for (final f in store.files.values.where((f) => images && f.needsOcr)) {
           if (ocrOk && ocrSized(f)) {
             if (tooBig(f, ocr: true)) {
@@ -633,13 +653,15 @@ class Indexer {
           }
         }
         ocrQ.sort(bySize);
-        final (ocrByType, ocrTypes) = groupByType(ocrQ, (f) => f.ext, (f) => f.size.toDouble());
+        final (ocrByType, ocrTypes) =
+            groupByType(ocrQ, (f) => f.ext, (f) => f.size.toDouble());
         ocrQ
           ..clear()
           ..addAll(ocrByType);
         rankTypes(ocrTypes);
         final pdfOcr = ocrOk && ocr.readsPdf;
-        if (!readVideos) pending -= store.files.values.where((f) => f.needsVideo).length;
+        if (!readVideos)
+          pending -= store.files.values.where((f) => f.needsVideo).length;
         recountRoots();
 
         analysisClock.start();
@@ -693,8 +715,8 @@ class Indexer {
               final List<ExtractResult> results;
               try {
                 results = await w.run(ExtractJob(
-                [for (final f in batch) f.path],
-                [for (final f in batch) f.ext],
+                  [for (final f in batch) f.path],
+                  [for (final f in batch) f.ext],
                   deadline?.millisecondsSinceEpoch ?? 8640000000000000,
                 ));
               } finally {
@@ -720,7 +742,8 @@ class Indexer {
                 if (r.error != null && !(pdfOcr && f.ext == 'pdf')) {
                   f.status = IndexStatus.failed;
                 } else if (r.error != null) {
-                  f.content = ''; // unreadable PDF text layer – OCR below may still read it
+                  f.content =
+                      ''; // unreadable PDF text layer – OCR below may still read it
                 } else {
                   f
                     ..content = r.text ?? ''
@@ -729,7 +752,10 @@ class Indexer {
                   engine.upsert(f, contentTf: r.termFreq);
                 }
                 var finished = true;
-                if (pdfOcr && f.ext == 'pdf' && f.content.trim().length < 20 && ocrSized(f)) {
+                if (pdfOcr &&
+                    f.ext == 'pdf' &&
+                    f.content.trim().length < 20 &&
+                    ocrSized(f)) {
                   // No text layer – a scanned / image-only PDF. Read its pages with OCR.
                   f
                     ..source = ContentSource.ocr
@@ -785,7 +811,8 @@ class Indexer {
             current = f.path;
             busy++;
             try {
-              final limit = Duration(seconds: f.ext == 'pdf' ? 120 : 20); // PDFs: many pages
+              final limit = Duration(
+                  seconds: f.ext == 'pdf' ? 120 : 20); // PDFs: many pages
               final cap = left < limit ? left : limit;
               final read = await ocr.analyzeImage(f.path).timeout(cap);
               f
@@ -819,7 +846,10 @@ class Indexer {
         // Videos: background runs only – one can take minutes. Runs that leave them out
         // don't count them as left to read; they stay queued for the next run.
         final videoQ = readVideos
-            ? groupByType(store.files.values.where((f) => f.needsVideo).toList()..sort(bySize), (f) => f.ext,
+            ? groupByType(
+                store.files.values.where((f) => f.needsVideo).toList()
+                  ..sort(bySize),
+                (f) => f.ext,
                 (f) => f.size.toDouble()).$1
             : <IndexedFile>[];
         rankTypes(videoQ.map((f) => f.ext));
@@ -855,20 +885,27 @@ class Indexer {
               ..reset()
               ..start();
             videoNumber++;
-            videoCount = videoNumber + videoQ.skip(vi).where((v) => v.status == IndexStatus.pending).length;
+            videoCount = videoNumber +
+                videoQ
+                    .skip(vi)
+                    .where((v) => v.status == IndexStatus.pending)
+                    .length;
             emit(force: true);
             busy++;
             try {
               final segs = await video.analyze(f.path, onProgress: (x) {
                 if (videoPath != f.path) return;
                 videoFraction = x;
-                emit(force: true); // the native side already sends at most every 1 %
+                emit(
+                    force:
+                        true); // the native side already sends at most every 1 %
               }).timeout(kVideoAnalysisLimit + const Duration(minutes: 1));
               if (_cancelled) return; // stopped part-way – stays queued
               f
                 ..segments = segs
                 ..source = ContentSource.video
-                ..status = segs.isEmpty ? IndexStatus.nameOnly : IndexStatus.indexed;
+                ..status =
+                    segs.isEmpty ? IndexStatus.nameOnly : IndexStatus.indexed;
               engine.upsert(f);
               unawaited(store.save()); // a video takes minutes: keep it
             } catch (_) {
@@ -901,8 +938,10 @@ class Indexer {
         final lanes = <Future<void>>[
           for (final w in List.of(_workers)) textLane(w),
           if (videoQ.isNotEmpty) videoLane(),
-          if (images && (ocrQ.isNotEmpty || (pdfOcr && textQ.any((f) => f.ext == 'pdf'))))
-            for (var i = 0; i < (ocrReaders ?? ocr.parallelism); i++) ocrLaneCounted(),
+          if (images &&
+              (ocrQ.isNotEmpty || (pdfOcr && textQ.any((f) => f.ext == 'pdf'))))
+            for (var i = 0; i < (ocrReaders ?? ocr.parallelism); i++)
+              ocrLaneCounted(),
         ];
 
         var spawning = 0;
@@ -926,10 +965,13 @@ class Indexer {
         if (live) {
           _enqueue = (f) {
             if (timeUp()) return false;
-            rootsStale = true; // new or changed: the folder counts are redone shortly
+            rootsStale =
+                true; // new or changed: the folder counts are redone shortly
             typeRank.putIfAbsent(f.ext, () => typeRank.length);
-            if (tooBig(f, ocr: f.needsOcr)) return false; // the background run after this reads it
-            if (!images && f.needsOcr) return false; // documents-only run: the next one reads it
+            if (tooBig(f, ocr: f.needsOcr))
+              return false; // the background run after this reads it
+            if (!images && f.needsOcr)
+              return false; // documents-only run: the next one reads it
             if (f.needsVideo) {
               if (!readVideos) return false; // the next run reads it
               videoQ.add(f);
@@ -984,7 +1026,9 @@ class Indexer {
     final left = store.files.values
         .where((f) => f.isPending && !leftForBackground(f))
         .length;
-    final background = store.files.values.where((f) => f.isPending && leftForBackground(f)).length;
+    final background = store.files.values
+        .where((f) => f.isPending && leftForBackground(f))
+        .length;
     pending = left;
     final secs = max(0.001, analysisClock.elapsedMilliseconds / 1000);
     emit(force: true);

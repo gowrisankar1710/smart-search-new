@@ -652,7 +652,7 @@ class AppController extends ChangeNotifier {
 
   static List<String> _ordered(Iterable<String> exts) => exts.toList()
     ..sort((a, b) {
-      final t = typeTier(a).compareTo(typeTier(b));
+      final t = typeOrder(a).compareTo(typeOrder(b));
       return t != 0 ? t : a.compareTo(b);
     });
 

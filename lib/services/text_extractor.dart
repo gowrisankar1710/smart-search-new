@@ -5,7 +5,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
-import 'package:archive/archive.dart';
+import 'package:archive/archive_io.dart';
 import 'package:syncfusion_flutter_pdf/pdf.dart';
 
 import '../core/file_types.dart';
@@ -43,6 +43,10 @@ String? extractText(String path, String ext) {
       return _zip(file, (n) => n == 'content.xml');
     case 'rtf':
       return _rtf(file);
+    case 'zip':
+      return _archiveListing(_zipNames(file));
+    case 'rar':
+      return _archiveListing(_rarNames(file));
     case 'doc':
     case 'xls':
     case 'ppt':
@@ -166,6 +170,154 @@ String _utf16le(List<int> b, int start) {
     codes.add(b[i] | (b[i + 1] << 8));
   }
   return String.fromCharCodes(codes);
+}
+
+// ---------------------------------------------------------------- Archives (.zip / .rar)
+/// Archives are not unpacked: the names of the files inside are what becomes searchable.
+const _maxArchiveEntries = 20000;
+
+String _archiveListing(List<String> names) {
+  final buf = StringBuffer();
+  for (final n in names) {
+    if (n.isEmpty || n.endsWith('/') || n.endsWith(r'\')) continue;
+    // "docs/Q3 report.pdf" → "docs Q3 report.pdf": folder names are words too.
+    buf.writeln(n.replaceAll(RegExp(r'[/\\]+'), ' '));
+  }
+  return buf.toString();
+}
+
+/// Entry names from the zip's central directory; contents are never decompressed.
+List<String> _zipNames(File f) {
+  final input = InputFileStream(f.path);
+  try {
+    final dir = ZipDirectory.read(input);
+    return [for (final h in dir.fileHeaders.take(_maxArchiveEntries)) h.filename];
+  } finally {
+    input.closeSync();
+  }
+}
+
+/// Entry names from RAR 4 / RAR 5 block headers. Archives with encrypted headers
+/// (names hidden behind a password) give nothing.
+List<String> _rarNames(File f) {
+  final raf = f.openSync();
+  try {
+    final len = raf.lengthSync();
+    final sig = raf.readSync(8);
+    const rar = [0x52, 0x61, 0x72, 0x21, 0x1A, 0x07];
+    if (sig.length < 7) return const [];
+    for (var i = 0; i < rar.length; i++) {
+      if (sig[i] != rar[i]) return const [];
+    }
+    if (sig[6] == 0x00) return _rar4Names(raf, len);
+    if (sig[6] == 0x01 && sig.length == 8 && sig[7] == 0x00) return _rar5Names(raf, len);
+    return const [];
+  } finally {
+    raf.closeSync();
+  }
+}
+
+int _le(List<int> b, int at, int n) {
+  var v = 0;
+  for (var i = n - 1; i >= 0; i--) {
+    v = v * 256 + b[at + i];
+  }
+  return v;
+}
+
+List<String> _rar4Names(RandomAccessFile raf, int len) {
+  final names = <String>[];
+  var pos = 7;
+  while (pos + 7 <= len && names.length < _maxArchiveEntries) {
+    raf.setPositionSync(pos);
+    final base = raf.readSync(7);
+    if (base.length < 7) break;
+    final type = base[2];
+    final flags = _le(base, 3, 2);
+    final headSize = _le(base, 5, 2);
+    if (headSize < 7) break;
+    var next = pos + headSize;
+    if (type == 0x73 && flags & 0x0080 != 0) break; // encrypted headers
+    if (type == 0x7B) break; // end of archive
+    if (type == 0x74) {
+      raf.setPositionSync(pos);
+      final h = raf.readSync(headSize);
+      if (h.length < 32) break;
+      var packSize = _le(h, 7, 4);
+      final nameSize = _le(h, 26, 2);
+      var at = 32;
+      if (flags & 0x0100 != 0) {
+        packSize += _le(h, 32, 4) * 0x100000000;
+        at += 8;
+      }
+      if (at + nameSize > h.length) break;
+      var raw = h.sublist(at, at + nameSize);
+      if (flags & 0x0200 != 0) {
+        final z = raw.indexOf(0);
+        if (z >= 0) raw = raw.sublist(0, z); // plain name; the packed Unicode copy follows
+      }
+      names.add(utf8.decode(raw, allowMalformed: true));
+      next += packSize;
+    } else if (flags & 0x8000 != 0) {
+      raf.setPositionSync(pos + 7);
+      final add = raf.readSync(4);
+      if (add.length < 4) break;
+      next += _le(add, 0, 4);
+    }
+    if (next <= pos) break;
+    pos = next;
+  }
+  return names;
+}
+
+List<String> _rar5Names(RandomAccessFile raf, int len) {
+  final names = <String>[];
+  var pos = 8;
+  while (pos + 7 <= len && names.length < _maxArchiveEntries) {
+    raf.setPositionSync(pos + 4); // skip CRC32
+    final pre = raf.readSync(3);
+    var i = 0;
+    int vint(List<int> b) {
+      var v = 0, shift = 0;
+      while (i < b.length) {
+        final c = b[i++];
+        v += (c & 0x7F) << shift;
+        if (c & 0x80 == 0) return v;
+        shift += 7;
+        if (shift > 56) break;
+      }
+      throw const FormatException('bad RAR5 header');
+    }
+
+    final headSize = vint(pre);
+    if (headSize <= 0 || headSize > (2 << 20)) break;
+    final start = pos + 4 + i; // header data begins after its size field
+    raf.setPositionSync(start);
+    final h = raf.readSync(headSize);
+    if (h.length < headSize) break;
+    i = 0;
+    final type = vint(h);
+    final flags = vint(h);
+    if (flags & 1 != 0) vint(h); // extra area size
+    final dataSize = flags & 2 != 0 ? vint(h) : 0;
+    if (type == 4 || type == 5) break; // encrypted headers / end of archive
+    if (type == 2) {
+      final fileFlags = vint(h);
+      vint(h); // unpacked size
+      vint(h); // attributes
+      if (fileFlags & 2 != 0) i += 4; // mtime
+      if (fileFlags & 4 != 0) i += 4; // CRC32
+      vint(h); // compression
+      vint(h); // host OS
+      final nameLen = vint(h);
+      if (i + nameLen > h.length) break;
+      if (fileFlags & 1 == 0) names.add(utf8.decode(h.sublist(i, i + nameLen), allowMalformed: true));
+    }
+    final next = start + headSize + dataSize;
+    if (next <= pos) break;
+    pos = next;
+  }
+  return names;
 }
 
 // ---------------------------------------------------------------- RTF

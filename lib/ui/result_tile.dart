@@ -22,7 +22,7 @@ class ResultTile extends StatefulWidget {
   final SearchHit hit;
   final bool selected;
 
-  /// Single click selects (shows details); double click opens. Null → click opens.
+  /// Click selects (shows details). A file opens only with its Open button.
   final VoidCallback? onSelect;
 
   @override
@@ -70,8 +70,7 @@ class _ResultTileState extends State<ResultTile> {
             borderRadius: BorderRadius.circular(12),
             clipBehavior: Clip.antiAlias,
             child: InkWell(
-              onTap: widget.onSelect ?? () => openHit(context, hit),
-              onDoubleTap: widget.onSelect == null ? null : () => openHit(context, hit),
+              onTap: widget.onSelect,
               onLongPress: () => showActions(context, f.path),
               onSecondaryTap: () => showActions(context, f.path),
               hoverColor: Colors.transparent,
@@ -95,6 +94,8 @@ class _ResultTileState extends State<ResultTile> {
                         ),
                         const SizedBox(width: 8),
                         Text(formatDate(f.modified), style: muted),
+                        const SizedBox(width: 10),
+                        _OpenButton(onPressed: () => openHit(context, hit)),
                       ]),
                       const SizedBox(height: 3),
                       Row(children: [
@@ -143,6 +144,34 @@ class _ResultTileState extends State<ResultTile> {
               ),
             ),
           ),
+        ),
+      ),
+    );
+  }
+}
+
+/// The one way a result is opened – searching or selecting never opens a file.
+class _OpenButton extends StatelessWidget {
+  const _OpenButton({required this.onPressed});
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return SizedBox(
+      height: 28,
+      child: FilledButton.tonalIcon(
+        onPressed: onPressed,
+        icon: const Icon(Icons.open_in_new_rounded, size: 15),
+        label: const Text('Open'),
+        style: FilledButton.styleFrom(
+          padding: const EdgeInsets.symmetric(horizontal: 10),
+          visualDensity: VisualDensity.compact,
+          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          textStyle: Theme.of(context).textTheme.labelMedium?.copyWith(fontWeight: FontWeight.w600),
+          backgroundColor: cs.primary.withValues(alpha: 0.10),
+          foregroundColor: cs.primary,
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
         ),
       ),
     );

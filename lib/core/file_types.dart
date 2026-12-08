@@ -24,7 +24,11 @@ const _archiveExt = {'zip', 'rar', '7z', 'tar', 'gz', 'tgz', 'bz2', 'xz', 'iso',
 
 const _zipOfficeExt = {'docx', 'docm', 'dotx', 'pptx', 'xlsx', 'xlsm', 'odt', 'ods', 'odp'};
 const _legacyBinaryExt = {'doc', 'xls', 'ppt'};
-const _contentExt = {'pdf', 'rtf', ..._zipOfficeExt, ..._legacyBinaryExt, ...textExtensions};
+/// Archives whose list of files inside is read and made searchable (not their contents).
+const listedArchiveExtensions = <String>{'zip', 'rar'};
+const _contentExt = {
+  'pdf', 'rtf', ..._zipOfficeExt, ..._legacyBinaryExt, ...textExtensions, ...listedArchiveExtensions,
+};
 
 FileKind kindForExt(String ext) {
   if (ext == 'pdf') return FileKind.pdf;
@@ -72,6 +76,7 @@ const subtitleExtensions = <String>{'srt', 'vtt'};
 /// Relative CPU cost per byte of extracting text. Feeds the indexer's speed model.
 double extractionCostFactor(String ext) {
   if (ext == 'pdf') return 6;
+  if (listedArchiveExtensions.contains(ext)) return 0.01; // headers only
   if (_zipOfficeExt.contains(ext)) return 3;
   if (_legacyBinaryExt.contains(ext)) return 2;
   return 1;
@@ -80,6 +85,7 @@ double extractionCostFactor(String ext) {
 /// Hard size caps: files above these are indexed by name only.
 int maxExtractBytes(String ext) {
   if (ext == 'pdf') return 80 << 20;
+  if (listedArchiveExtensions.contains(ext)) return 1 << 40; // only the file list is read
   if (_zipOfficeExt.contains(ext)) return 60 << 20;
   if (_legacyBinaryExt.contains(ext)) return 20 << 20;
   return 50 << 20; // text files: only the first 1 MB is read anyway
@@ -91,6 +97,7 @@ int maxExtractBytes(String ext) {
 /// hold Search back for minutes – most of all with Windows OCR.
 int quickReadBytes(String ext, {bool ocr = false}) {
   if (ext == 'pdf') return ocr ? 3 << 20 : 25 << 20; // scanned PDF: every page is OCR'd
+  if (listedArchiveExtensions.contains(ext)) return 1 << 40;
   if (ocr || ocrExtensions.contains(ext)) return 8 << 20;
   if (_zipOfficeExt.contains(ext)) return 20 << 20;
   if (_legacyBinaryExt.contains(ext)) return 10 << 20;
@@ -143,8 +150,18 @@ int typeTier(String ext) {
   }
 }
 
-/// [files] grouped by extension, one type after another: types in [typeTier] order, and
-/// within a tier the type that is quickest to read in full ([cost] summed) first – so the
+/// File types analysed first, in this order; every other type follows (see [typeOrder]).
+const priorityExtensions = <String>[
+  'pdf', 'docx', 'xlsx', 'pptx', 'csv', 'txt', 'html', 'rar', 'json', 'xml', 'zip',
+];
+final _priorityRank = {for (var i = 0; i < priorityExtensions.length; i++) priorityExtensions[i]: i};
+
+/// Position of [ext] in the analysis order: [priorityExtensions] first, in their listed
+/// order, then the remaining types by [typeTier].
+int typeOrder(String ext) => _priorityRank[ext] ?? priorityExtensions.length + typeTier(ext);
+
+/// [files] grouped by extension, one type after another: types in [typeOrder], and
+/// within the same place the type that is quickest to read in full ([cost] summed) first – so the
 /// first type is ready to search as soon as possible. Within a type, [files] keep their
 /// order. Returns the type order too.
 (List<T>, List<String>) groupByType<T>(List<T> files, String Function(T) extOf, double Function(T) cost) {
@@ -155,7 +172,7 @@ int typeTier(String ext) {
   }
   final order = total.keys.toList()
     ..sort((a, b) {
-      final t = typeTier(a).compareTo(typeTier(b));
+      final t = typeOrder(a).compareTo(typeOrder(b));
       if (t != 0) return t;
       final c = total[a]!.compareTo(total[b]!);
       return c != 0 ? c : a.compareTo(b);
