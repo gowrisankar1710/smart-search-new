@@ -28,7 +28,9 @@ abstract class OcrEngine {
   Future<String> recognize(String path);
 
   /// Text plus objects/scenes. Engines without a classifier return text only.
-  Future<ImageReading> analyzeImage(String path);
+  /// [pages]: for a PDF, the 0-based pages to read (its pages without a text layer);
+  /// null reads every page.
+  Future<ImageReading> analyzeImage(String path, {List<int>? pages});
 }
 
 /// Bump when the OCR engine/settings change so images already read get re-read.
@@ -172,10 +174,12 @@ class NativeOcrEngine implements OcrEngine {
   }
 
   @override
-  Future<ImageReading> analyzeImage(String path) async {
+  Future<ImageReading> analyzeImage(String path, {List<int>? pages}) async {
     if (!await isAvailable()) return const ImageReading('');
     if (!_native!) return ImageReading(await fallback!.recognize(path));
-    final r = await _channel.invokeMapMethod<String, Object?>('analyzeImage', {'path': path}) ?? const {};
+    final r = await _channel.invokeMapMethod<String, Object?>(
+            'analyzeImage', {'path': path, if (pages != null) 'pages': pages}) ??
+        const {};
     return ImageReading((r['text'] as String?) ?? '', parseNativeLabels((r['labels'] as List?) ?? const []));
   }
 }
@@ -220,7 +224,7 @@ class MlKitOcrEngine implements OcrEngine {
   }
 
   @override
-  Future<ImageReading> analyzeImage(String path) async => ImageReading(await recognize(path));
+  Future<ImageReading> analyzeImage(String path, {List<int>? pages}) async => ImageReading(await recognize(path));
 }
 
 /// Desktop OCR through the free Tesseract CLI, if it is installed. Reads English, and
@@ -274,5 +278,5 @@ class TesseractOcrEngine implements OcrEngine {
   }
 
   @override
-  Future<ImageReading> analyzeImage(String path) async => ImageReading(await recognize(path));
+  Future<ImageReading> analyzeImage(String path, {List<int>? pages}) async => ImageReading(await recognize(path));
 }

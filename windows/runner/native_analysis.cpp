@@ -143,6 +143,25 @@ const std::string* StringArg(const flutter::MethodCall<EncodableValue>& call, co
   return std::get_if<std::string>(&it->second);
 }
 
+// 0-based page numbers ("pages": [3, 7]); empty when absent.
+std::vector<uint32_t> PagesArg(const flutter::MethodCall<EncodableValue>& call) {
+  std::vector<uint32_t> out;
+  const auto* args = std::get_if<EncodableMap>(call.arguments());
+  if (!args) return out;
+  auto it = args->find(EncodableValue(std::string("pages")));
+  if (it == args->end()) return out;
+  const auto* list = std::get_if<EncodableList>(&it->second);
+  if (!list) return out;
+  for (const auto& v : *list) {
+    if (const auto* i = std::get_if<int32_t>(&v)) {
+      if (*i >= 0) out.push_back(static_cast<uint32_t>(*i));
+    } else if (const auto* l = std::get_if<int64_t>(&v)) {
+      if (*l >= 0) out.push_back(static_cast<uint32_t>(*l));
+    }
+  }
+  return out;
+}
+
 double DoubleArg(const flutter::MethodCall<EncodableValue>& call, const char* key, double fallback) {
   const auto* args = std::get_if<EncodableMap>(call.arguments());
   if (!args) return fallback;
@@ -500,14 +519,26 @@ bool EndsWithPdf(const std::string& path) {
   return ext == ".pdf";
 }
 
-// Scanned / image-only PDFs have no text layer: render each page and read it.
-std::string OcrPdf(const std::string& path) {
-  constexpr uint32_t kMaxPages = 30;
+// Pages without a text layer: render each and read it. |only|: 0-based pages to read
+// (the scanned pages of a PDF that has text elsewhere); empty reads every page.
+std::string OcrPdf(const std::string& path, const std::vector<uint32_t>& only = {}) {
+  // A guard against runaway files only, never a shortcut: 30 pages left the rest of
+  // long scans unsearchable.
+  constexpr uint32_t kMaxPages = 2000;
   auto file = wst::StorageFile::GetFileFromPathAsync(winrt::to_hstring(path)).get();
   auto doc = winrt::Windows::Data::Pdf::PdfDocument::LoadFromFileAsync(file).get();
   std::string out;
-  const uint32_t pages = (std::min)(doc.PageCount(), kMaxPages);
-  for (uint32_t i = 0; i < pages; i++) {
+  const uint32_t count = doc.PageCount();
+  std::vector<uint32_t> wanted;
+  if (only.empty()) {
+    for (uint32_t i = 0; i < count; i++) wanted.push_back(i);
+  } else {
+    for (uint32_t i : only) {
+      if (i < count) wanted.push_back(i);
+    }
+  }
+  if (wanted.size() > kMaxPages) wanted.resize(kMaxPages);
+  for (uint32_t i : wanted) {
     auto page = doc.GetPage(i);
     const auto size = page.Size();
     const double long_side = (std::max)(size.Width, size.Height);
@@ -673,11 +704,11 @@ EncodableList TopClasses(const std::vector<float>& probs, size_t count) {
   return out;
 }
 
-EncodableValue AnalyzeImage(const std::string& path) {
+EncodableValue AnalyzeImage(const std::string& path, const std::vector<uint32_t>& pages = {}) {
   EncodableMap out{{EncodableValue("text"), EncodableValue(std::string())},
                    {EncodableValue("labels"), EncodableValue(EncodableList())}};
   if (EndsWithPdf(path)) {
-    out[EncodableValue("text")] = EncodableValue(OcrPdf(path));
+    out[EncodableValue("text")] = EncodableValue(OcrPdf(path, pages));
     return EncodableValue(out);
   }
   auto stream = OpenFile(path);
@@ -998,13 +1029,13 @@ void HandleOcr(const flutter::MethodCall<EncodableValue>& call, std::unique_ptr<
   }
   auto r = Share(std::move(result));
   const bool full = method == "analyzeImage";
-  ImagePool::Instance().Post([r, p = *path, full]() {
+  ImagePool::Instance().Post([r, p = *path, full, pages = PagesArg(call)]() {
     EncodableValue value = full ? EncodableValue(EncodableMap{}) : EncodableValue(std::string());
     try {
       if (full) {
-        value = AnalyzeImage(p);
+        value = AnalyzeImage(p, pages);
       } else {
-        value = EncodableValue(EndsWithPdf(p) ? OcrPdf(p) : OcrPicture(Decode(OpenFile(p), OcrMaxSide(), kOcrMinSide)));
+        value = EncodableValue(EndsWithPdf(p) ? OcrPdf(p, pages) : OcrPicture(Decode(OpenFile(p), OcrMaxSide(), kOcrMinSide)));
       }
     } catch (...) {
     }

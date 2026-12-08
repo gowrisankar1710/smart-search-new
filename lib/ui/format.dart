@@ -1,3 +1,4 @@
+import 'dart:math';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -42,6 +43,18 @@ String formatTimeLeft(Duration d) {
   final h = m ~/ 60, rest = (m % 60 / 5).round() * 5;
   return rest == 0 || rest == 60 ? 'about ${rest == 60 ? h + 1 : h} h left' : 'about $h h $rest min left';
 }
+
+/// A rounded time estimate: "≈ 40 s", "≈ 3 min", "≈ 1 h 10 min".
+String formatEstimate(Duration d) {
+  final s = d.inSeconds;
+  if (s < 60) return '≈ ${max(1, s)} s';
+  final m = (s / 60).round();
+  if (m < 60) return '≈ $m min';
+  return m % 60 == 0 ? '≈ ${m ~/ 60} h' : '≈ ${m ~/ 60} h ${m % 60} min';
+}
+
+/// A plain, rounded duration for estimates: "40 s", "9 min", "1 h 10 min".
+String formatDuration(Duration d) => formatEstimate(d).replaceFirst('≈ ', '');
 
 /// "12 ms" below a second, otherwise seconds.
 String formatMillis(Duration d) => d.inMilliseconds < 1000 ? '${d.inMilliseconds} ms' : formatSeconds(d);

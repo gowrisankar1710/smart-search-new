@@ -242,7 +242,7 @@ class _FakeOcrEngine implements OcrEngine {
   Future<String> recognize(String path) async => 'receipt total 42';
 
   @override
-  Future<ImageReading> analyzeImage(String path) async {
+  Future<ImageReading> analyzeImage(String path, {List<int>? pages}) async {
     if (delay > Duration.zero) await Future<void>.delayed(delay);
     return const ImageReading('receipt total 42', [ImageLabel('document', 0.9)]);
   }

@@ -10,8 +10,10 @@ import 'package:syncfusion_flutter_pdf/pdf.dart';
 
 import '../core/file_types.dart';
 
-const _maxPdfPages = 300;
-const _maxPlainBytes = 1 << 20; // 1 MB of a text file is plenty for search
+// Limits only against runaway files – never cut a normal document short: everything
+// in it must be searchable. (A 300-page cap left long PDFs half unsearchable.)
+const _maxPlainBytes = 16 << 20; // 16 MB of text: a 5,000-page book is about 10 MB
+const _maxZipText = 16 << 20; // characters from one Office / ODF file
 
 /// Returns raw extracted text, or null when the type has no extractor.
 String? extractText(String path, String ext) {
@@ -44,7 +46,7 @@ String? extractText(String path, String ext) {
     case 'rtf':
       return _rtf(file);
     case 'zip':
-      return _archiveListing(_zipNames(file));
+      return _zipContents(file);
     case 'rar':
       return _archiveListing(_rarNames(file));
     case 'doc':
@@ -60,16 +62,44 @@ String? extractText(String path, String ext) {
 }
 
 // ---------------------------------------------------------------- PDF
-String _pdf(File f) {
-  final doc = PdfDocument(inputBytes: f.readAsBytesSync());
+/// A PDF's text layer, every page, and its pages without one.
+class PdfText {
+  const PdfText(this.text, this.blankPages, this.pageCount);
+  final String text;
+
+  /// 0-based pages with (almost) no text layer: scanned pages, pictures of text. Only
+  /// these need OCR – not the whole document.
+  final List<int> blankPages;
+  final int pageCount;
+}
+
+/// Fewer visible characters than this on a page: no real text layer (a page number,
+/// a stray header). Such pages are read with OCR.
+const kPdfBlankPageChars = 20;
+
+/// Reads a PDF's text page by page (measured slightly faster than all at once) and
+/// notes which pages have no text layer.
+PdfText extractPdf(String path) {
+  final doc = PdfDocument(inputBytes: File(path).readAsBytesSync());
   try {
     final count = doc.pages.count;
-    if (count == 0) return '';
-    return PdfTextExtractor(doc).extractText(startPageIndex: 0, endPageIndex: min(count, _maxPdfPages) - 1);
+    final x = PdfTextExtractor(doc);
+    final buf = StringBuffer();
+    final blank = <int>[];
+    for (var i = 0; i < count; i++) {
+      final t = x.extractText(startPageIndex: i, endPageIndex: i);
+      if (t.replaceAll(_space, '').length < kPdfBlankPageChars) blank.add(i);
+      if (t.isNotEmpty) buf.writeln(t);
+    }
+    return PdfText(buf.toString(), blank, count);
   } finally {
     doc.dispose();
   }
 }
+
+final _space = RegExp(r'\s+');
+
+String _pdf(File f) => extractPdf(f.path).text;
 
 // ---------------------------------------------------------------- Office Open XML / ODF
 String _zip(File f, bool Function(String name) want, {String Function(String name, String xml)? transform}) {
@@ -79,7 +109,7 @@ String _zip(File f, bool Function(String name) want, {String Function(String nam
     if (!entry.isFile || !want(entry.name)) continue;
     final xml = utf8.decode(entry.content as List<int>, allowMalformed: true);
     buf.writeln(transform != null ? transform(entry.name, xml) : xmlToText(xml));
-    if (buf.length > 600000) break;
+    if (buf.length > _maxZipText) break;
   }
   return buf.toString();
 }
@@ -186,14 +216,59 @@ String _archiveListing(List<String> names) {
   return buf.toString();
 }
 
-/// Entry names from the zip's central directory; contents are never decompressed.
-List<String> _zipNames(File f) {
+// Limits against runaway archives only (zip bombs, disk images): every normal document
+// inside is read in full.
+const _maxZipEntryBytes = 64 << 20;
+const _maxZipTotalBytes = 256 << 20;
+
+/// The names of every file inside, then the text of each supported document inside
+/// (PDF, Word, Excel, PowerPoint, text…), read with the same readers as files on disk.
+/// The index (central directory) is read first; only supported entries are unpacked,
+/// identical entries (same CRC-32 and size) once, archives inside archives not at all.
+String _zipContents(File f) {
   final input = InputFileStream(f.path);
+  Directory? tmp;
   try {
     final dir = ZipDirectory.read(input);
-    return [for (final h in dir.fileHeaders.take(_maxArchiveEntries)) h.filename];
+    final headers = dir.fileHeaders.take(_maxArchiveEntries).toList();
+    final out = StringBuffer(_archiveListing([for (final h in headers) h.filename]));
+    final seen = <String>{};
+    var total = 0;
+    for (var i = 0; i < headers.length; i++) {
+      final h = headers[i];
+      final name = h.filename;
+      if (name.endsWith('/')) continue;
+      final dot = name.lastIndexOf('.');
+      final ext = dot < 0 ? '' : name.substring(dot + 1).toLowerCase();
+      if (ext.isEmpty || listedArchiveExtensions.contains(ext) || !hasExtractableText(ext)) continue;
+      final size = h.uncompressedSize ?? 0;
+      if (size <= 0 || size > _maxZipEntryBytes || total + size > _maxZipTotalBytes) continue;
+      if (h.generalPurposeBitFlag & 1 != 0) continue; // password-protected entry
+      if (!seen.add('${h.crc32}:$size')) continue; // an identical copy, already read
+      final file = h.file;
+      if (file == null) continue;
+      try {
+        final bytes = file.content;
+        total += size;
+        tmp ??= Directory.systemTemp.createTempSync('sfs_zip');
+        final part = File('${tmp.path}/e$i.$ext')..writeAsBytesSync(bytes, flush: false);
+        final text = extractText(part.path, ext);
+        part.deleteSync();
+        if (text != null && text.trim().isNotEmpty) {
+          out
+            ..writeln()
+            ..writeln(text);
+        }
+      } catch (_) {
+        // One unreadable entry never fails the archive: its name is still listed.
+      }
+    }
+    return out.toString();
   } finally {
     input.closeSync();
+    try {
+      tmp?.deleteSync(recursive: true);
+    } catch (_) {}
   }
 }
 
@@ -338,7 +413,7 @@ String _binaryStrings(File f) {
   final raf = f.openSync();
   late List<int> b;
   try {
-    b = raf.readSync(min(raf.lengthSync(), 8 << 20));
+    b = raf.readSync(min(raf.lengthSync(), 32 << 20));
   } finally {
     raf.closeSync();
   }
@@ -367,7 +442,7 @@ String _binaryStrings(File f) {
         flush(wide);
       }
     }
-    if (out.length > 200000) break;
+    if (out.length > 4 << 20) break;
   }
   flush(ascii);
   flush(wide);

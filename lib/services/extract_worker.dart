@@ -12,12 +12,15 @@ class ExtractJob {
 }
 
 class ExtractResult {
-  const ExtractResult(this.path, this.text, this.termFreq, this.error, this.micros);
+  const ExtractResult(this.path, this.text, this.termFreq, this.error, this.micros, {this.ocrPages});
   final String path;
   final String? text;
   final Map<String, int>? termFreq; // computed off the UI thread
   final String? error;
   final int micros;
+
+  /// PDFs: 0-based pages without a text layer, for OCR. Null when every page has text.
+  final List<int>? ocrPages;
 }
 
 /// A long-lived background isolate that extracts and tokenises document text.
@@ -78,9 +81,18 @@ void _workerMain(SendPort main) {
       if (DateTime.now().millisecondsSinceEpoch >= job.deadlineMs) break;
       final sw = Stopwatch()..start();
       try {
-        final raw = extractText(job.paths[i], job.exts[i]);
+        List<int>? ocrPages;
+        final String? raw;
+        if (job.exts[i] == 'pdf') {
+          final pdf = extractPdf(job.paths[i]);
+          raw = pdf.text;
+          if (pdf.blankPages.isNotEmpty) ocrPages = pdf.blankPages;
+        } else {
+          raw = extractText(job.paths[i], job.exts[i]);
+        }
         final text = raw == null ? '' : normalizeContent(raw);
-        out.add(ExtractResult(job.paths[i], text, contentTermFrequencies(text), null, sw.elapsedMicroseconds));
+        out.add(ExtractResult(job.paths[i], text, contentTermFrequencies(text), null, sw.elapsedMicroseconds,
+            ocrPages: ocrPages));
       } catch (e) {
         out.add(ExtractResult(job.paths[i], null, null, '$e', sw.elapsedMicroseconds));
       }

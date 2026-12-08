@@ -122,5 +122,5 @@ class _NoOcr implements OcrEngine {
   @override
   Future<String> recognize(String path) async => '';
   @override
-  Future<ImageReading> analyzeImage(String path) async => const ImageReading('');
+  Future<ImageReading> analyzeImage(String path, {List<int>? pages}) async => const ImageReading('');
 }

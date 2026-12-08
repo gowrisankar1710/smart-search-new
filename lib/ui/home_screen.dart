@@ -16,7 +16,6 @@ import 'format.dart';
 import 'result_tile.dart';
 import 'settings_sheet.dart';
 import 'theme.dart';
-import 'video_player_view.dart';
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key, required this.controller});
@@ -930,7 +929,7 @@ class _ResultSummary extends StatelessWidget {
               children: nameKeywords != null
                   ? [
                       TextSpan(text: '$n $files', style: strong),
-                      const TextSpan(text: ' named with '),
+                      const TextSpan(text: ' contain '),
                       for (var i = 0; i < nameKeywords!.length; i++) ...[
                         if (i > 0) const TextSpan(text: ' + '),
                         TextSpan(text: '“${nameKeywords![i]}”', style: strong),

@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:archive/archive.dart';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:syncfusion_flutter_pdf/pdf.dart';
 import 'package:smart_file_search/core/file_types.dart';
 import 'package:smart_file_search/core/indexed_file.dart';
 import 'package:smart_file_search/services/index_store.dart';
@@ -34,7 +35,7 @@ class _FakeOcrEngine implements OcrEngine {
   @override
   Future<String> recognize(String path) async => 'receipt total 42';
   @override
-  Future<ImageReading> analyzeImage(String path) async => const ImageReading('receipt total 42', []);
+  Future<ImageReading> analyzeImage(String path, {List<int>? pages}) async => const ImageReading('receipt total 42', []);
 }
 
 void main() {
@@ -45,10 +46,11 @@ void main() {
     ];
     final (ordered, types) = groupByType(files, (f) => extensionOf(f.$1), (f) => f.$2);
     expect(types, ['docx', 'txt', 'jpg', 'dart']);
-    // The 11 priority types are handed out first, in their listed order.
+    // The 10 priority types are handed out first, in their listed order; then PDFs
+    // (read by their own readers from the start), then the rest.
     final (_, prio) = groupByType(
         ['zip', 'png', 'md', 'xml', 'json', 'rar', 'html', 'txt', 'csv', 'pptx', 'xlsx', 'docx', 'pdf'], (e) => e, (_) => 1.0);
-    expect(prio, [...priorityExtensions, 'md', 'png']);
+    expect(prio, [...priorityExtensions, 'pdf', 'md', 'png']);
     // Within a type the given order is kept.
     expect(ordered.map((f) => f.$1), ['report.docx', 'a.txt', 'b.txt', 'notes.txt', 'photo.jpg', 'main.dart']);
     expect(typeLabel('pdf'), '.pdf');
@@ -145,7 +147,7 @@ void main() {
     expect(one.extCounts, {'txt': 1, 'md': 1});
   });
 
-  test('the 11 priority types are analysed before any other type, with several readers', () async {
+  test('the 10 priority types are analysed before any other type, with several readers', () async {
     final dir = await Directory.systemTemp.createTemp('prio');
     addTearDown(() => dir.delete(recursive: true));
     void make(String ext, int n, String body) {
@@ -179,7 +181,7 @@ void main() {
     );
 
     final read = engine.read;
-    // Every file of the 11 priority types is read before any other type is started –
+    // Every file of the 10 priority types is read before any other type is started –
     // images included. (Within them readers work in parallel, so which finishes first
     // varies; the order they are handed out in is checked by groupByType's test.)
     final lastPriority = read.lastIndexWhere(isPriorityType);
@@ -187,5 +189,91 @@ void main() {
     expect(lastPriority, lessThan(firstOther), reason: '$read');
     expect(read.where(isPriorityType).length, 6 + 8 + 6 + 6 + 6 + 1);
     expect(read.skip(lastPriority + 1).toSet(), {'md', 'png'});
+  });
+
+  test('identical copies are read once, failures retried once, locked PDFs skipped', () async {
+    final dir = await Directory.systemTemp.createTemp('perf');
+    addTearDown(() => dir.delete(recursive: true));
+    for (final sub in ['a', 'b', 'c']) {
+      Directory('${dir.path}/$sub').createSync();
+      File('${dir.path}/$sub/minutes.txt').writeAsStringSync('alpha quarterly minutes');
+    }
+    // Same type and size, different text: not a copy.
+    File('${dir.path}/other.txt').writeAsStringSync('gamma quarterly minutes');
+    // Not a real Word file: fails, is tried once more, then counts as failed.
+    File('${dir.path}/broken.docx').writeAsBytesSync(List.generate(400, (i) => (i * 37) % 251));
+    // Password-protected PDF: skipped, not retried.
+    final locked = PdfDocument()..pages.add();
+    locked.security.userPassword = 'secret';
+    File('${dir.path}/locked.pdf').writeAsBytesSync(await locked.save());
+    locked.dispose();
+
+    final engine = _RecordingEngine();
+    IndexProgress? last;
+    await Indexer(IndexStore(), engine, _FakeOcrEngine()).run(
+      roots: [ScanRoot(dir.path, 'Test')],
+      skipPaths: const [],
+      onProgress: (p) => last = p,
+      videos: false,
+      maxWorkers: 3,
+    );
+
+    expect(engine.read.where((e) => e == 'txt').length, 4, reason: 'two read + two copies filled in');
+    expect(last!.duplicates, 2);
+    expect(last!.retried, 1);
+    expect(last!.failed, 1);
+    expect(last!.skipped, 1);
+    // Every copy is searchable by its text.
+    expect(engine.find('alpha').hits.length, 3);
+    expect(engine.find('gamma').hits.length, 1);
+    // Each type read in this run ends with its measured analysis time.
+    final txt = last!.types.firstWhere((t) => t.ext == 'txt');
+    expect(txt.ready, isTrue);
+    expect(txt.estimateFinal, isTrue);
+    expect(txt.files, 4);
+  });
+
+  test('PDFs are read alongside from the start and never hold the other types up', () async {
+    final dir = await Directory.systemTemp.createTemp('pdfq');
+    addTearDown(() => dir.delete(recursive: true));
+    for (var i = 0; i < 40; i++) {
+      final doc = PdfDocument();
+      for (var pg = 0; pg < 12; pg++) {
+        doc.pages.add().graphics.drawString('Report $i page $pg', PdfStandardFont(PdfFontFamily.helvetica, 12));
+      }
+      File('${dir.path}/report_$i.pdf').writeAsBytesSync(await doc.save());
+      doc.dispose();
+    }
+    for (var i = 0; i < 30; i++) {
+      File('${dir.path}/note_$i.txt').writeAsStringSync('meeting notes $i');
+    }
+    for (var i = 0; i < 6; i++) {
+      File('${dir.path}/todo_$i.md').writeAsStringSync('# plan $i');
+    }
+
+    final engine = _RecordingEngine();
+    IndexProgress? last;
+    await Indexer(IndexStore(), engine, _FakeOcrEngine()).run(
+      roots: [ScanRoot(dir.path, 'Test')],
+      skipPaths: const [],
+      onProgress: (p) => last = p,
+      videos: false,
+      maxWorkers: 4,
+    );
+    final read = engine.read;
+    // The other types waited for the priority types only…
+    expect(read.lastIndexOf('txt'), lessThan(read.indexOf('md')), reason: '$read');
+    // …not for the PDFs, which were still being read on their own readers.
+    expect(read.lastIndexOf('md'), lessThan(read.lastIndexOf('pdf')), reason: '$read');
+    expect(read.where((e) => e == 'pdf').length, 40);
+
+    // Each queue reports its own progress, and all finished.
+    final queues = {for (final q in last!.queues) q.queue: q};
+    expect(queues[AnalysisQueue.priority]!.files, 30);
+    expect(queues[AnalysisQueue.pdf]!.files, 40);
+    expect(queues[AnalysisQueue.other]!.files, 6);
+    for (final q in queues.values) {
+      expect(q.done, isTrue, reason: q.queue.label);
+    }
   });
 }

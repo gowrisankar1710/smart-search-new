@@ -204,15 +204,7 @@ class _RunningBody extends StatelessWidget {
         const SizedBox(height: 22),
         _Steps(active: step),
         const SizedBox(height: 22),
-        Row(children: [
-          _Stat(icon: Icons.task_alt_rounded, label: 'Files analysed', value: analysed),
-          const SizedBox(width: 10),
-          _Stat(
-            icon: Icons.category_outlined,
-            label: 'Types ready of ${types.length}',
-            value: p?.typesReady ?? 0,
-          ),
-        ]),
+        _PerfGrid(progress: p, analysed: analysed, reading: reading),
         const SizedBox(height: 16),
         _CurrentType(types: types, scanning: !reading, scanned: p?.scanned ?? 0),
       ],
@@ -476,11 +468,24 @@ class _TypeRow extends StatelessWidget {
     final kind = kindForExt(t.ext);
     final state = _stateOf(t, scanning: scanning);
     final files = '${formatCount(t.files)} ${t.files == 1 ? 'file' : 'files'}';
+    // The whole type's analysis time: measured once ready, estimated before that.
+    final est = t.estimate;
+    // The time sits apart from the file count, right-aligned and never cut short:
+    // "9 min left" while read, "est. 1 min" while waiting, "took 52.3 s" once ready.
+    final tl = t.timeLeft;
+    final String? time = switch (state) {
+      _TypeState.ready => est != null && t.estimateFinal ? 'took ${formatSeconds(est)}' : null,
+      _TypeState.reading => tl != null
+          ? '${formatDuration(tl)} left'
+          : (est != null ? 'est. ${formatDuration(est)}' : null),
+      _TypeState.waiting => est != null ? 'est. ${formatDuration(est)}' : null,
+      _ => null,
+    };
     final (String detail, Color detailColor) = switch (state) {
       _TypeState.found => ('$files found', cs.onSurfaceVariant),
-      _TypeState.ready => ('$files · ready to search', _green),
-      _TypeState.reading => ('${formatCount(t.analysed)} of ${formatCount(t.total)} analysed', _brand),
-      _TypeState.waiting => ('$files · waiting', cs.onSurfaceVariant),
+      _TypeState.ready => ('$files · ready', _green),
+      _TypeState.reading => ('${formatCount(t.analysed)} / ${formatCount(t.total)} files', _brand),
+      _TypeState.waiting => (time == null ? '$files · waiting' : files, cs.onSurfaceVariant),
       _TypeState.later => ('$files · after Search opens', cs.onSurfaceVariant),
     };
     final tile = Container(
@@ -531,14 +536,29 @@ class _TypeRow extends StatelessWidget {
               ),
               const SizedBox(height: 4),
             ],
-            Text(detail,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: tt.labelSmall?.copyWith(
-                  color: detailColor,
-                  fontWeight: state == _TypeState.ready ? FontWeight.w600 : null,
-                  fontFeatures: const [FontFeature.tabularFigures()],
-                )),
+            Row(children: [
+              Expanded(
+                child: Text(detail,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: tt.labelSmall?.copyWith(
+                      color: detailColor,
+                      fontWeight: state == _TypeState.ready ? FontWeight.w600 : null,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    )),
+              ),
+              if (time != null) ...[
+                const SizedBox(width: 8),
+                Text(time,
+                    maxLines: 1,
+                    softWrap: false,
+                    style: tt.labelSmall?.copyWith(
+                      color: detailColor,
+                      fontWeight: FontWeight.w700,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    )),
+              ],
+            ]),
           ]),
         ),
       ]),
@@ -761,46 +781,132 @@ class _StepDot extends StatelessWidget {
   }
 }
 
-class _Stat extends StatelessWidget {
-  const _Stat({required this.icon, required this.label, required this.value});
-  final IconData icon;
-  final String label;
-  final int value;
+/// Live figures of the analysis: every file found and the overall speed, then each
+/// queue – the 10 priority types, PDFs (read alongside from the start) and the other
+/// types – with its own progress, speed and time left.
+class _PerfGrid extends StatelessWidget {
+  const _PerfGrid({required this.progress, required this.analysed, required this.reading});
+  final IndexProgress? progress;
+  final int analysed;
+  final bool reading;
 
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
-    return Expanded(
-      child: Container(
-        padding: const EdgeInsets.fromLTRB(12, 12, 12, 12),
-        decoration: BoxDecoration(
-          color: cs.surface,
-          borderRadius: BorderRadius.circular(14),
-          border: Border.all(color: cs.outlineVariant),
-        ),
-        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Icon(icon, size: 18, color: _brand),
-          const SizedBox(height: 8),
-          TweenAnimationBuilder<double>(
-            tween: Tween(end: value.toDouble()),
-            duration: const Duration(milliseconds: 400),
-            builder: (_, v, __) => FittedBox(
-              fit: BoxFit.scaleDown,
-              alignment: Alignment.centerLeft,
-              child: Text(
-                formatCount(v.round()),
-                style: tt.titleLarge?.copyWith(
-                  fontWeight: FontWeight.w800,
-                  letterSpacing: -0.5,
-                  fontFeatures: const [FontFeature.tabularFigures()],
-                ),
-              ),
+    final p = progress;
+    final speed = p?.filesPerSecond ?? 0;
+    Widget cell(IconData icon, String value, String label) => Expanded(
+          child: Container(
+            padding: const EdgeInsets.fromLTRB(10, 9, 10, 9),
+            decoration: BoxDecoration(
+              color: cs.surface,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: cs.outlineVariant),
             ),
+            child: Row(children: [
+              Icon(icon, size: 16, color: _brand),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  FittedBox(
+                    fit: BoxFit.scaleDown,
+                    alignment: Alignment.centerLeft,
+                    child: Text(value,
+                        style: tt.titleSmall?.copyWith(
+                          fontWeight: FontWeight.w800,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        )),
+                  ),
+                  Text(label, maxLines: 1, style: tt.labelSmall?.copyWith(color: cs.onSurfaceVariant)),
+                ]),
+              ),
+            ]),
           ),
-          Text(label, style: tt.labelSmall?.copyWith(color: cs.onSurfaceVariant)),
-        ]),
+        );
+    final queues = [...?p?.queues.where((q) => q.files > 0)];
+    return Column(children: [
+      Row(children: [
+        cell(Icons.folder_copy_outlined, formatCount(p?.found ?? 0), 'Total files'),
+        const SizedBox(width: 8),
+        cell(Icons.speed_rounded, reading && speed > 0 ? speed.toStringAsFixed(speed < 10 ? 1 : 0) : '–', 'Files / s'),
+      ]),
+      if (reading)
+        for (final q in queues) ...[
+          const SizedBox(height: 8),
+          _QueueCard(queue: q),
+        ],
+    ]);
+  }
+}
+
+/// One queue: name, progress bar, files done of all, %, speed and time left.
+class _QueueCard extends StatelessWidget {
+  const _QueueCard({required this.queue});
+  final QueueProgress queue;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+    final q = queue;
+    final color = q.done ? _green : _brand;
+    final pct = (q.fraction * 100).floor();
+    final tail = q.done
+        ? (q.took == null ? 'done' : 'done in ${formatSeconds(q.took!)}')
+        : (q.timeLeft == null ? '' : '${formatDuration(q.timeLeft!)} left');
+    return Container(
+      padding: const EdgeInsets.fromLTRB(12, 9, 12, 9),
+      decoration: BoxDecoration(
+        color: q.done ? _green.withValues(alpha: 0.06) : cs.surface,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: q.done ? _green.withValues(alpha: 0.35) : cs.outlineVariant),
       ),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Row(children: [
+          if (q.done) ...[
+            const Icon(Icons.check_circle_rounded, size: 15, color: _green),
+            const SizedBox(width: 6),
+          ],
+          Expanded(
+            child: Text(q.queue.label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: tt.labelLarge?.copyWith(fontWeight: FontWeight.w700)),
+          ),
+          Text('$pct%',
+              style: tt.labelMedium?.copyWith(
+                fontWeight: FontWeight.w800,
+                color: color,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              )),
+        ]),
+        const SizedBox(height: 5),
+        _Bar(value: q.fraction, color: color),
+        const SizedBox(height: 5),
+        Row(children: [
+          Expanded(
+            child: Text('${formatCount(q.analysed)} / ${formatCount(q.files)} files',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: tt.labelSmall?.copyWith(
+                  color: cs.onSurfaceVariant,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                )),
+          ),
+          if (tail.isNotEmpty) ...[
+            const SizedBox(width: 8),
+            Text(tail,
+                maxLines: 1,
+                softWrap: false,
+                style: tt.labelSmall?.copyWith(
+                  color: q.done ? _green : cs.onSurface,
+                  fontWeight: FontWeight.w700,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                )),
+          ],
+        ]),
+      ]),
     );
   }
 }

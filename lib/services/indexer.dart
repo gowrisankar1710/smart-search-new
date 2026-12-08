@@ -58,6 +58,9 @@ class TypeProgress {
     required this.files,
     required this.analysed,
     required this.background,
+    this.estimate,
+    this.timeLeft,
+    this.perFile,
   });
 
   /// Lower case, no dot; empty for files without an extension.
@@ -82,6 +85,68 @@ class TypeProgress {
 
   /// Every file of this type this run handles is analysed (and there was at least one).
   bool get ready => total > 0 && analysed >= total;
+
+  /// Total time to analyse this type in this run: measured once [ready], otherwise time
+  /// spent so far plus the time left, predicted from how fast this type (or, before
+  /// enough of it is read, the others) has actually been read – weighted by file size,
+  /// format cost and whether pages need OCR. Null when this run reads none of it.
+  final Duration? estimate;
+
+  /// Predicted time until every file of this type is analysed; null when done or not
+  /// yet predictable.
+  final Duration? timeLeft;
+
+  /// Average reading time of one file of this type so far – what makes a type slow.
+  final Duration? perFile;
+
+  /// [estimate] is the measured time, not a prediction.
+  bool get estimateFinal => ready && estimate != null;
+}
+
+/// The three queues of an analysis, each tracked on its own.
+enum AnalysisQueue {
+  priority('Priority types', '10 types: .docx .xlsx .pptx .csv .txt .html .rar .json .xml .zip'),
+  pdf('PDF documents', 'Own readers, alongside from the start'),
+  other('Other types', 'After the priority types');
+
+  const AnalysisQueue(this.label, this.detail);
+  final String label;
+  final String detail;
+
+  static AnalysisQueue of(String ext) => isBackgroundPdf(ext)
+      ? AnalysisQueue.pdf
+      : isPriorityType(ext)
+          ? AnalysisQueue.priority
+          : AnalysisQueue.other;
+}
+
+/// How far one queue has got: its files, speed and time left.
+class QueueProgress {
+  const QueueProgress({
+    required this.queue,
+    required this.files,
+    required this.analysed,
+    this.filesPerSecond = 0,
+    this.timeLeft,
+    this.took,
+  });
+  final AnalysisQueue queue;
+
+  /// Files of this queue's types this run handles, and how many are analysed.
+  final int files;
+  final int analysed;
+
+  /// Files read per second since this queue started.
+  final double filesPerSecond;
+
+  /// Predicted time until the queue is done; null when done or not yet predictable.
+  final Duration? timeLeft;
+
+  /// How long the queue took, once done.
+  final Duration? took;
+
+  double get fraction => files == 0 ? 1 : (analysed / files).clamp(0.0, 1.0);
+  bool get done => files > 0 && analysed >= files;
 }
 
 class IndexProgress {
@@ -106,8 +171,48 @@ class IndexProgress {
     this.scanned = 0,
     this.roots = const [],
     this.types = const [],
+    this.queues = const [],
+    this.inProgress = 0,
+    this.readersBusy = 0,
+    this.readers = 0,
+    this.memoryBytes = 0,
+    this.memoryPauses = 0,
+    this.failed = 0,
+    this.skipped = 0,
+    this.duplicates = 0,
+    this.retried = 0,
   });
   final IndexPhase phase;
+
+  /// The priority, PDF and other queues, each with its own progress.
+  final List<QueueProgress> queues;
+
+  /// Files being read right now, by every reader together.
+  final int inProgress;
+
+  /// Readers (text, OCR, video lanes) at work right now, of [readers] running.
+  final int readersBusy;
+  final int readers;
+
+  /// Memory the app uses now (all readers included), and how often readers waited for
+  /// it to come down (see the indexer's memory limit).
+  final int memoryBytes;
+  final int memoryPauses;
+
+  /// Share of the readers at work, 0–1.
+  double get utilisation => readers == 0 ? 0 : (readersBusy / readers).clamp(0.0, 1.0);
+
+  /// Files that could not be read, even after a second try.
+  final int failed;
+
+  /// Files known by name only: password-protected, or over the size limit.
+  final int skipped;
+
+  /// Identical copies of a file read once – their text was taken from it.
+  final int duplicates;
+
+  /// Files that failed once and were tried again.
+  final int retried;
   final int found;
   final int analysed;
   final int remaining;
@@ -206,6 +311,98 @@ class IndexSummary {
 /// How far back the reading pace is measured for the time left.
 const _rateWindow = Duration(seconds: 30);
 
+/// Predicted work handed to a reader at once: small enough that the last big files
+/// are spread over every reader, big enough that tiny files are not sent one by one.
+const _batchSeconds = 0.3;
+
+/// Readers pause before taking more files while the app uses more memory than this
+/// (at least one keeps going): no overload from too many big files at once.
+const _memSoftLimitBytes = 2560 << 20; // 2.5 GB
+
+/// A type whose files take longer than this each, as measured, is handed out one file
+/// at a time (like PDFs): a batch of slow files would keep one reader busy alone.
+const _slowFileSecs = 0.05;
+
+/// How far one file type has got, for its time estimate (see [TypeProgress.estimate]).
+class _TypeStats {
+  int startMs = -1, endMs = -1; // analysis clock: first file taken, last file done
+  double workSecs = 0; // reading time of the files read so far (one reader's time)
+  double doneUnits = 0; // their cost: size × format factor (see [extractionCostFactor])
+  int doneFiles = 0;
+  double unitsLeft = 0; // cost of the files still queued for the text readers
+  int ocrLeft = 0; // files still queued for OCR (pictures, scanned PDFs)
+  double ocrSecs = 0;
+  int ocrDone = 0;
+  final fit = _TimeFit(); // reading time against cost, for the files still queued
+}
+
+/// Reading time against file cost, fitted on a log–log scale: big files take longer,
+/// but rarely in proportion to their size (a dense 200 KB PDF can take longer than a
+/// 4 MB one). Predicts one file's reading time in seconds.
+class _TimeFit {
+  int n = 0;
+  double sx = 0, sy = 0, sxx = 0, sxy = 0, syy = 0;
+
+  void add(double cost, double secs) {
+    final x = log(cost), y = log(max(secs, 1e-4));
+    n++;
+    sx += x;
+    sy += y;
+    sxx += x * x;
+    sxy += x * y;
+    syy += y * y;
+  }
+
+  double predict(double cost) {
+    final mx = sx / n, my = sy / n;
+    final vx = sxx / n - mx * mx;
+    // Slope from the data, kept sensible. Files are read smallest first, so the fit
+    // sees only the small end; fitted there alone the slope came out flat and the big
+    // files left at the end were under-predicted by half. Measured over whole runs of
+    // PDFs: 70× the size took about 35× the time (slope ≈ 0.85).
+    final b = vx < 0.05 ? 0.8 : ((sxy / n - mx * my) / vx).clamp(0.6, 1.2);
+    final a = my - b * mx;
+    // Residual spread: the mean of a log-normal time is above its median.
+    final resid = max(0.0, syy / n - my * my - b * b * vx);
+    return exp(a + b * log(cost) + min(resid, 2.0) / 2);
+  }
+}
+
+/// Password-protected documents: nothing but the password opens them.
+bool _isLocked(String error) {
+  final e = error.toLowerCase();
+  return e.contains('encrypted') || e.contains('password');
+}
+
+/// Fingerprint of a file for spotting identical copies: its size plus FNV-1a hashes of
+/// its first and last 64 KB. Null when it can't be read.
+Future<String?> _fingerprint(String path, int size) async {
+  RandomAccessFile? raf;
+  try {
+    raf = await File(path).open();
+    const chunk = 64 * 1024;
+    int fnv(List<int> b) {
+      var h = 0xcbf29ce484222325;
+      for (final x in b) {
+        h = (h ^ x) * 0x100000001b3;
+      }
+      return h;
+    }
+
+    final head = await raf.read(chunk);
+    var tail = const <int>[];
+    if (size > chunk) {
+      await raf.setPosition(max(chunk, size - chunk));
+      tail = await raf.read(chunk);
+    }
+    return '$size:${fnv(head).toRadixString(16)}:${fnv(tail).toRadixString(16)}';
+  } catch (_) {
+    return null;
+  } finally {
+    await raf?.close();
+  }
+}
+
 class Indexer {
   Indexer(this.store, this.engine, this.ocr, {VideoAnalyzer? video})
       : video = video ?? SubtitleVideoAnalyzer();
@@ -293,17 +490,21 @@ class Indexer {
         : null;
 
     final isMobile = Platform.isAndroid || Platform.isIOS;
-    // Half the cores at most, even for the first analysis: the other half keeps the
-    // computer usable (all but one core froze slower PCs).
+    // All cores but two (at most 8): two stay free so the computer stays usable – all
+    // but one core froze slower PCs. Measured on 8 cores: 6 readers read 300 PDFs in
+    // 17.5 s, 4 in 23 s, 7 no faster than 6 (PDF reading then saturates the CPU).
     final nWorkers = maxWorkers ??
-        (isMobile ? 2 : (Platform.numberOfProcessors ~/ 2).clamp(1, 4));
+        (isMobile ? 2 : max(Platform.numberOfProcessors ~/ 2, Platform.numberOfProcessors - 2).clamp(1, 8));
 
     var phase = IndexPhase.preparing;
     var found = store.files.length;
     var analysed = 0;
     var bytesDone = 0;
     var pending = store.files.values.where((f) => f.isPending).length;
-    var activeWorkers = 0;
+    var activeWorkers = 0; // text readers alive
+    var ocrRunning = 0; // OCR lanes alive
+    var videoLanes = 0; // video lanes alive
+    var busy = 0; // lanes reading a file right now – for the readers' utilisation
     String? current;
     String? videoPath;
     var videoFraction = 0.0;
@@ -408,6 +609,73 @@ class Indexer {
     var rootsStale = false;
     var lastRecount = DateTime(2000);
 
+    // ---- live performance figures
+    var inProgress = 0, failedCount = 0, skippedCount = 0, duplicateCount = 0, retriedCount = 0;
+    var memoryPauses = 0;
+    final typeStats = <String, _TypeStats>{};
+    _TypeStats statsOf(String ext) => typeStats[ext] ??= _TypeStats();
+    // Readers that mainly read PDFs, and the rest (set once the queues are known).
+    var pdfLaneCount = 0;
+    int lanesFor(String ext) => max(1, isBackgroundPdf(ext) ? pdfLaneCount : nWorkers - pdfLaneCount);
+    final globalFit = _TimeFit(); // every type: for types with too few files read yet
+    // Predicted reading time (one reader) of the files still queued, per type – summed
+    // at most once a second from the queue (see [workLeftNow]).
+    Map<String, double> Function()? workLeftNow;
+    var workLeft = <String, double>{};
+    var workLeftAt = -100000;
+    var ocrLaneCount = 1;
+    double globalSecsPerUnit() {
+      var w = 0.0, u = 0.0;
+      for (final t in typeStats.values) {
+        w += t.workSecs;
+        u += t.doneUnits;
+      }
+      return u > 0 && w > 0 ? w / u : 1 / (3.0 * 1024 * 1024);
+    }
+
+    double globalOcrSecs(String ext) {
+      var w = 0.0, n = 0;
+      for (final t in typeStats.values) {
+        w += t.ocrSecs;
+        n += t.ocrDone;
+      }
+      return n >= 2 ? w / n : (ext == 'pdf' ? 8.0 : 1.5);
+    }
+
+    /// Average reading time of one file of [ext] so far (text and OCR), or null.
+    final typeLeft = <String, Duration>{}; // per type: predicted time left (see estimateFor)
+    Duration? avgFor(String ext) {
+      final t = typeStats[ext];
+      if (t == null || t.doneFiles + t.ocrDone == 0) return null;
+      return Duration(microseconds: ((t.workSecs + t.ocrSecs) / (t.doneFiles + t.ocrDone) * 1e6).round());
+    }
+
+    Duration? estimateFor(String ext, bool ready) {
+      final t = typeStats[ext];
+      if (t == null || (t.startMs < 0 && t.unitsLeft <= 0 && t.ocrLeft <= 0)) return null;
+      final nowMs = analysisClock.elapsedMilliseconds;
+      typeLeft.remove(ext);
+      if (ready) {
+        if (t.startMs < 0) return null;
+        if (t.endMs < 0) t.endMs = nowMs;
+        return Duration(milliseconds: t.endMs - t.startMs);
+      }
+      t.endMs = -1;
+      // Too little read yet to predict from: no figure rather than a wild one (fitted
+      // on the first handful of tiny files, it was off by 10×).
+      if ((globalFit.n < 15 || nowMs < 3000) && t.unitsLeft > 0) return null;
+      if (workLeftNow != null && nowMs - workLeftAt >= 1000) {
+        workLeft = workLeftNow!();
+        workLeftAt = nowMs;
+      }
+      final textLeft = workLeft[ext] ?? max(0.0, t.unitsLeft) * globalSecsPerUnit();
+      final perOcr = t.ocrDone >= 2 ? t.ocrSecs / t.ocrDone : globalOcrSecs(ext);
+      final left = textLeft / lanesFor(ext) + max(0, t.ocrLeft) * perOcr / max(1, ocrLaneCount);
+      final spent = t.startMs < 0 ? 0 : nowMs - t.startMs;
+      typeLeft[ext] = Duration(milliseconds: (left * 1000).round());
+      return Duration(milliseconds: spent + (left * 1000).round());
+    }
+
     List<TypeProgress> typeSnapshot() {
       final out = [
         for (final e in tFiles.entries)
@@ -417,6 +685,10 @@ class Indexer {
               files: e.value,
               analysed: min(e.value, tDone[e.key] ?? 0),
               background: tBackground[e.key] ?? 0,
+              estimate: estimateFor(
+                  e.key, max(0, e.value - (tBackground[e.key] ?? 0)) > 0 && (tDone[e.key] ?? 0) >= e.value - (tBackground[e.key] ?? 0)),
+              timeLeft: typeLeft[e.key],
+              perFile: avgFor(e.key),
             ),
       ];
       // Types with nothing to read this run first (in the order they were found), then
@@ -432,6 +704,46 @@ class Indexer {
         return o != 0 ? o : ra.compareTo(rb);
       });
       return out;
+    }
+
+    List<QueueProgress> queueSnapshot(List<TypeProgress> types) {
+      final nowMs = analysisClock.elapsedMilliseconds;
+      return [
+        for (final q in AnalysisQueue.values)
+          () {
+            final mine = types.where((t) => AnalysisQueue.of(t.ext) == q && t.total > 0).toList();
+            var files = 0, analysedQ = 0, readNow = 0, start = -1, end = -1;
+            var leftMs = 0;
+            var predictable = true;
+            for (final t in mine) {
+              files += t.total;
+              analysedQ += min(t.analysed, t.total);
+              final st = typeStats[t.ext];
+              if (st != null) {
+                readNow += st.doneFiles + st.ocrDone;
+                if (st.startMs >= 0 && (start < 0 || st.startMs < start)) start = st.startMs;
+                if (st.endMs > end) end = st.endMs;
+              }
+              if (t.ready) continue;
+              final l = t.timeLeft ?? (t.analysed == 0 ? t.estimate : null);
+              if (l == null) {
+                predictable = false;
+              } else {
+                leftMs += l.inMilliseconds;
+              }
+            }
+            final done = files > 0 && analysedQ >= files;
+            final secs = start < 0 ? 0 : ((done && end > start ? end : nowMs) - start) / 1000;
+            return QueueProgress(
+              queue: q,
+              files: files,
+              analysed: analysedQ,
+              filesPerSecond: secs > 0.3 ? readNow / secs : 0,
+              timeLeft: done || !predictable || files == 0 ? null : Duration(milliseconds: leftMs),
+              took: done && start >= 0 && end > start ? Duration(milliseconds: end - start) : null,
+            );
+          }(),
+      ];
     }
 
     List<RootProgress> rootSnapshot() => [
@@ -482,6 +794,7 @@ class Indexer {
               milliseconds: (v * (1 - videoFraction) / videoFraction).round());
         }
       }
+      final typesNow = typeSnapshot();
       onProgress(IndexProgress(
         phase: phase,
         found: found,
@@ -502,7 +815,17 @@ class Indexer {
         videoTimeLeft: videoTimeLeft,
         scanned: scanned,
         roots: rootSnapshot(),
-        types: typeSnapshot(),
+        types: typesNow,
+        queues: queueSnapshot(typesNow),
+        inProgress: inProgress,
+        readersBusy: min(busy, activeWorkers + ocrRunning + videoLanes),
+        readers: activeWorkers + ocrRunning + videoLanes,
+        memoryBytes: ProcessInfo.currentRss,
+        memoryPauses: memoryPauses,
+        failed: failedCount,
+        skipped: skippedCount,
+        duplicates: duplicateCount,
+        retried: retriedCount,
       ));
     }
 
@@ -610,12 +933,84 @@ class Indexer {
           if (deferred.add(f)) pending--;
           return true;
         });
+        // ---- identical files (one document copied to several folders) are read once.
+        // Only files of the same type and size can be identical; those are compared by
+        // a fingerprint of their first and last 64 KB. A copy of a file read in an
+        // earlier run takes its text at once; copies of a file still queued wait for it.
+        final copiesOf = <IndexedFile, List<IndexedFile>>{};
+        void takeCopy(IndexedFile src, IndexedFile c, Map<String, int>? tf) {
+          if (c.status != IndexStatus.pending) return;
+          c
+            ..content = src.content
+            ..source = src.source
+            ..labels = src.labels
+            ..status = src.status;
+          if (src.status == IndexStatus.indexed) engine.upsert(c, contentTf: tf);
+          if (src.status == IndexStatus.failed) failedCount++;
+          duplicateCount++;
+          analysed++;
+          pending--;
+          doneWith(c);
+        }
+
+        /// [src] is finished: its identical copies take its text (or its failure).
+        void settleCopies(IndexedFile src, Map<String, int>? tf) {
+          for (final c in copiesOf.remove(src) ?? const <IndexedFile>[]) {
+            takeCopy(src, c, tf);
+          }
+        }
+
+        final retried = <IndexedFile>{}; // failed once and queued again
+        // PDFs with a text layer and some pages without: the pages OCR reads (0-based).
+        final ocrPagesOf = <IndexedFile, List<int>>{};
+
+        {
+          final sameSize = <String, List<IndexedFile>>{};
+          for (final f in textQ) {
+            (sameSize['${f.ext}|${f.size}'] ??= []).add(f);
+          }
+          final readBefore = <String, List<IndexedFile>>{};
+          for (final f in store.files.values) {
+            if (f.status != IndexStatus.indexed || f.source != ContentSource.text || f.content.isEmpty) continue;
+            final k = '${f.ext}|${f.size}';
+            if (sameSize.containsKey(k)) (readBefore[k] ??= []).add(f);
+          }
+          final copies = <IndexedFile>{};
+          for (final e in sameSize.entries) {
+            final before = readBefore[e.key] ?? const <IndexedFile>[];
+            if (e.value.length + before.length < 2) continue;
+            final first = <String, IndexedFile>{};
+            for (final f in before) {
+              final fp = await _fingerprint(f.path, f.size);
+              if (fp != null) first.putIfAbsent(fp, () => f);
+            }
+            for (final f in e.value) {
+              final fp = await _fingerprint(f.path, f.size);
+              if (fp == null) continue;
+              final src = first[fp];
+              if (src == null) {
+                first[fp] = f;
+                continue;
+              }
+              copies.add(f);
+              if (src.status == IndexStatus.indexed) {
+                takeCopy(src, f, null);
+              } else {
+                (copiesOf[src] ??= []).add(f);
+              }
+            }
+          }
+          textQ.removeWhere(copies.contains);
+        }
+
         // One file type after another, so each type is complete – and searchable in full
         // – as early as possible, instead of every type finishing near the end.
         final (textByType, textTypes) = groupByType(textQ, (f) => f.ext, units);
+        // PDFs get a queue of their own, read by their own readers from the start.
+        final pdfQ = [for (final f in textByType) if (isBackgroundPdf(f.ext)) f];
         textQ
           ..clear()
-          ..addAll(textByType);
+          ..addAll(textByType.where((f) => !isBackgroundPdf(f.ext)));
         void rankTypes(Iterable<String> exts) {
           for (final e in exts) {
             typeRank.putIfAbsent(e, () => typeRank.length);
@@ -651,6 +1046,7 @@ class Indexer {
             }
           } else {
             f.status = IndexStatus.nameOnly;
+            skippedCount++;
             pending--;
           }
         }
@@ -662,6 +1058,13 @@ class Indexer {
           ..addAll(ocrByType);
         rankTypes(ocrTypes);
         final pdfOcr = ocrOk && ocr.readsPdf;
+        for (final f in textQ) {
+          statsOf(f.ext).unitsLeft += units(f);
+        }
+        for (final f in ocrQ) {
+          statsOf(f.ext).ocrLeft++;
+        }
+        ocrLaneCount = max(1, ocrReaders ?? ocr.parallelism);
         if (!readVideos)
           pending -= store.files.values.where((f) => f.needsVideo).length;
         recountRoots();
@@ -672,7 +1075,6 @@ class Indexer {
         // Background runs keep idle lanes alive while any lane is busy, because files
         // added on disk meanwhile are queued into this run (see [enqueue]).
         final live = deadline == null;
-        var busy = 0;
         bool keepWaiting() => live && busy > 0 && !_cancelled;
 
         var oi = 0; // OCR queue position
@@ -680,16 +1082,30 @@ class Indexer {
         // Live speed model, refined after every batch.
         var unitsPerSecPerWorker = 3.0 * 1024 * 1024;
         var batchSize = 6;
-        var qi = 0;
+        var qi = 0; // text queue position
+        var pi = 0; // PDF queue position
+        workLeftNow = () {
+          final out = <String, double>{};
+          for (final f in [...textQ.skip(qi), ...pdfQ.skip(pi)]) {
+            if (f.status != IndexStatus.pending) continue;
+            final t = typeStats[f.ext];
+            final fit = t != null && t.fit.n >= 15 ? t.fit : (globalFit.n >= 15 ? globalFit : null);
+            out[f.ext] = (out[f.ext] ?? 0) +
+                (fit == null ? units(f) * globalSecsPerUnit() : fit.predict(units(f)));
+          }
+          return out;
+        };
 
-        // ---- the priority types first, every other type after them ----
-        // Group 0 is the 11 types of [priorityExtensions]; group 1 is every other type.
-        // All lanes (text readers and OCR) read group 0 together, in priority order and
-        // in parallel. No file of group 1 – images included – is touched until every
-        // group 0 file is analysed (scanned PDFs count until their pages are read).
+        // ---- two queues: the priority types (then the rest), and PDFs alongside ----
+        // Group 0 is the 10 types of [priorityExtensions]; group 1 is every other type
+        // but PDF. Readers read group 0 together, in priority order and in parallel; no
+        // file of group 1 – images included – is touched until every group 0 file is
+        // analysed. PDFs are in neither: their own queue and readers run from the start,
+        // never waiting for the others and never holding them up.
         final inFlight = <String, int>{}; // files being read now, per type
         void flying(String ext, int n) {
           final v = (inFlight[ext] ?? 0) + n;
+          inProgress = max(0, inProgress + n);
           if (v <= 0) {
             inFlight.remove(ext);
           } else {
@@ -697,48 +1113,76 @@ class Indexer {
           }
         }
 
-        String? headType(List<IndexedFile> q, int from) {
+        String? headType(List<IndexedFile> q, int from, {bool skipPdf = false}) {
           for (var i = from; i < q.length; i++) {
+            if (skipPdf && isBackgroundPdf(q[i].ext)) continue;
             if (q[i].status == IndexStatus.pending) return q[i].ext;
           }
           return null;
         }
 
-        int groupOf(String ext) => isPriorityType(ext) ? 0 : 1;
+        int groupOf(String ext) => isBackgroundPdf(ext) ? -1 : (isPriorityType(ext) ? 0 : 1);
 
         /// The group being read: 0 while any priority file is queued or being read.
+        /// PDFs don't count – they never hold the others up.
         int? currentGroup() {
           int? g;
-          for (final e in [headType(textQ, qi), headType(ocrQ, oi), ...inFlight.keys]) {
-            if (e != null && (g == null || groupOf(e) < g)) g = groupOf(e);
+          for (final e in [headType(textQ, qi), headType(ocrQ, oi, skipPdf: true), ...inFlight.keys]) {
+            if (e == null || groupOf(e) < 0) continue;
+            if (g == null || groupOf(e) < g) g = groupOf(e);
           }
           return g;
         }
 
-        var ocrRunning = 0; // OCR lanes alive
         var textBlocked = false; // the last empty batch waits for the priority types
 
-        List<IndexedFile> takeBatch() {
+        /// Files of [ext] go one at a time: measured slow, or a heavy format before any
+        /// of it is measured (PDF, Office).
+        bool isSlow(String ext) {
+          final t = typeStats[ext];
+          if (t != null && t.doneFiles >= 5) return t.workSecs / t.doneFiles >= _slowFileSecs;
+          return extractionCostFactor(ext) >= 3;
+        }
+
+        /// The next files to read: from the PDF queue ([pdf]) or the other one.
+        List<IndexedFile> takeBatch({bool pdf = false}) {
           final out = <IndexedFile>[];
-          final cur = currentGroup();
-          textBlocked = false;
-          while (qi < textQ.length && out.length < batchSize) {
-            final f = textQ[qi];
+          final q = pdf ? pdfQ : textQ;
+          int at() => pdf ? pi : qi;
+          void next() => pdf ? pi++ : qi++;
+          final cur = pdf ? null : currentGroup();
+          if (!pdf) textBlocked = false;
+          // A batch holds about [_batchSeconds] of predicted work, never just a count:
+          // sized by count, one reader took ten big PDFs in a row (20 s) while the
+          // others had nothing left to do.
+          var batchSecs = 0.0;
+          while (at() < q.length && out.length < batchSize) {
+            final f = q[at()];
             if (f.status != IndexStatus.pending) {
-              qi++;
+              next();
               continue;
             }
-            if (groupOf(f.ext) != cur) {
+            if (!pdf && groupOf(f.ext) != cur) {
               // Priority files are still being read (by OCR, say): wait for them. Without
               // an OCR lane left to finish them, carry on rather than wait forever.
               if (out.isEmpty && (ocrRunning > 0 || inFlight.isNotEmpty)) textBlocked = true;
               if (out.isNotEmpty || textBlocked) break;
             }
-            qi++;
+            final est = units(f) / unitsPerSecPerWorker;
+            if (out.isNotEmpty && batchSecs + est > _batchSeconds) break;
+            // PDFs and Office files go one at a time: their reading time hardly follows
+            // their size (a dense 200 KB PDF can take longer than a 4 MB one), so any
+            // batch of them risks one reader finishing a long queue alone. One file per
+            // message costs well under a millisecond next to 20 ms+ of reading.
+            if (out.isNotEmpty && isSlow(f.ext)) break;
+            next();
             if (f.size > maxExtractBytes(f.ext)) {
               f.status = IndexStatus.nameOnly;
+              skippedCount++;
+              statsOf(f.ext).unitsLeft -= units(f);
               pending--;
               doneWith(f);
+              settleCopies(f, null);
               continue;
             }
             if (deadline != null) {
@@ -747,16 +1191,34 @@ class Indexer {
                 continue; // defer to background
             }
             out.add(f);
+            batchSecs += est;
+            if (isSlow(f.ext)) break;
           }
-          if (out.isNotEmpty) flying(out.first.ext, out.length);
+          if (out.isNotEmpty) {
+            flying(out.first.ext, out.length);
+            for (final f in out) {
+              final t = statsOf(f.ext);
+              if (t.startMs < 0) t.startMs = analysisClock.elapsedMilliseconds;
+            }
+          }
           return out;
         }
 
-        Future<void> textLane(ExtractWorker w) async {
+        /// A reader. [pdfFirst]: one of the PDF readers. Each takes from its own queue
+        /// and helps the other only when its own has nothing to give – PDFs never take a
+        /// reader the priority types could use, and no reader idles while work is left.
+        Future<void> textLane(ExtractWorker w, {bool pdfFirst = false}) async {
           activeWorkers++;
           try {
             while (!timeUp()) {
-              final batch = takeBatch();
+              if (busy > 0 && ProcessInfo.currentRss > _memSoftLimitBytes) {
+                // Memory is high: let the files being read finish first.
+                memoryPauses++;
+                await Future<void>.delayed(const Duration(milliseconds: 100));
+                continue;
+              }
+              var batch = takeBatch(pdf: pdfFirst);
+              if (batch.isEmpty) batch = takeBatch(pdf: !pdfFirst);
               if (batch.isEmpty) {
                 if (textBlocked) {
                   await Future<void>.delayed(const Duration(milliseconds: 40));
@@ -798,10 +1260,41 @@ class Indexer {
                 }
                 final f = byPath[r.path];
                 if (f == null) continue;
+                final err = r.error;
+                if (err != null && _isLocked(err)) {
+                  // Password-protected: no second try or OCR can open it. Its name is
+                  // still searchable.
+                  f.status = IndexStatus.nameOnly;
+                  skippedCount++;
+                  statsOf(f.ext).unitsLeft -= units(f);
+                  doneWith(f);
+                  settleCopies(f, null);
+                  pending--;
+                  continue;
+                }
+                if (err != null && retried.add(f)) {
+                  // One more try straight away (a file still being written, a passing
+                  // read error…) – the rest of the analysis carries on meanwhile.
+                  retriedCount++;
+                  if (isBackgroundPdf(f.ext)) {
+                    pdfQ.insert(pi, f);
+                  } else {
+                    textQ.insert(qi, f);
+                  }
+                  continue;
+                }
                 micros += r.micros;
                 doneUnits += units(f);
+                final ts = statsOf(f.ext)
+                  ..workSecs += r.micros / 1e6
+                  ..doneUnits += units(f)
+                  ..doneFiles += 1
+                  ..unitsLeft -= units(f);
+                ts.fit.add(units(f), r.micros / 1e6);
+                globalFit.add(units(f), r.micros / 1e6);
                 if (r.error != null && !(pdfOcr && f.ext == 'pdf')) {
                   f.status = IndexStatus.failed;
+                  failedCount++;
                 } else if (r.error != null) {
                   f.content =
                       ''; // unreadable PDF text layer – OCR below may still read it
@@ -813,14 +1306,20 @@ class Indexer {
                   engine.upsert(f, contentTf: r.termFreq);
                 }
                 var finished = true;
-                if (pdfOcr &&
-                    f.ext == 'pdf' &&
-                    f.content.trim().length < 20 &&
-                    ocrSized(f)) {
-                  // No text layer – a scanned / image-only PDF. Read its pages with OCR.
-                  f
-                    ..source = ContentSource.ocr
-                    ..status = IndexStatus.pending;
+                // PDFs: OCR only where there is no text layer. A scanned PDF has none at
+                // all – every page is read. A PDF with text and a few scanned pages is
+                // searchable now by its text, and only those pages are read and added.
+                final scanned = f.content.trim().length < 20;
+                final blankPages = r.ocrPages;
+                final someBlank =
+                    !scanned && blankPages != null && blankPages.isNotEmpty && f.status == IndexStatus.indexed;
+                if (pdfOcr && f.ext == 'pdf' && (scanned || someBlank) && ocrSized(f)) {
+                  if (scanned) {
+                    f.source = ContentSource.ocr;
+                  } else {
+                    ocrPagesOf[f] = blankPages!;
+                  }
+                  f.status = IndexStatus.pending;
                   if (!images || tooBig(f, ocr: true)) {
                     deferred.add(f); // the background run reads its pages
                     final i = ownerOf(f.path);
@@ -828,14 +1327,22 @@ class Indexer {
                       rBackground[i]++;
                       bump(tBackground, f.ext);
                     }
+                    for (final c in copiesOf.remove(f) ?? const <IndexedFile>[]) {
+                      deferred.add(c); // copies too: read with it later
+                      pending--;
+                    }
                   } else {
                     // Next in line for OCR: PDFs are only complete once its pages are read.
                     ocrQ.insert(min(oi, ocrQ.length), f);
+                    ts.ocrLeft++;
                     pending++;
                   }
                   finished = false; // counted when its pages are read
                 }
-                if (finished) doneWith(f);
+                if (finished) {
+                  doneWith(f);
+                  settleCopies(f, r.termFreq);
+                }
                 analysed++;
                 pending--;
                 bytesDone += f.size;
@@ -858,6 +1365,17 @@ class Indexer {
           }
         }
 
+        /// OCR could not read [f]. A PDF that has a text layer keeps it – searchable,
+        /// only its scanned pages are missing; anything else failed.
+        void failOcr(IndexedFile f) {
+          if (ocrPagesOf.remove(f) != null) {
+            f.status = IndexStatus.indexed;
+          } else {
+            f.status = IndexStatus.failed;
+            failedCount++;
+          }
+        }
+
         Future<void> ocrLane() async {
           while (!timeUp()) {
             if (oi >= ocrQ.length) {
@@ -868,6 +1386,7 @@ class Indexer {
             }
             final next = ocrQ[oi];
             if (next.status == IndexStatus.pending &&
+                !isBackgroundPdf(next.ext) && // scanned PDFs: the PDF queue, never waits
                 groupOf(next.ext) != currentGroup() &&
                 (activeWorkers > 0 || inFlight.isNotEmpty)) {
               // Priority files are still being read: images wait until they are done.
@@ -876,33 +1395,61 @@ class Indexer {
             }
             final f = ocrQ[oi++];
             if (f.status != IndexStatus.pending) continue;
+            final ots = statsOf(f.ext);
+            if (ots.startMs < 0) ots.startMs = analysisClock.elapsedMilliseconds;
+            final ocrClock = Stopwatch()..start();
             final left = remainingTime();
             if (deadline != null && left < const Duration(milliseconds: 700))
               return;
             current = f.path;
             busy++;
+            var again = false;
             try {
-              final limit = Duration(
-                  seconds: f.ext == 'pdf' ? 120 : 20); // PDFs: many pages
+              // Only a guard against a stuck reader, never a shortcut: a scanned PDF
+              // gets 30 s per MB (a page is ~0.1–0.3 MB and takes 1–3 s), at least 2
+              // minutes – 120 s flat failed long scans that were simply long.
+              final limit = f.ext == 'pdf'
+                  ? Duration(seconds: max(120, (f.size / 1048576 * 30).round()).clamp(120, 3600))
+                  : const Duration(seconds: 60);
               final cap = left < limit ? left : limit;
               flying(f.ext, 1);
-              final read = await ocr.analyzeImage(f.path).timeout(cap);
+              final pages = ocrPagesOf[f];
+              final read = await ocr.analyzeImage(f.path, pages: pages).timeout(cap);
+              if (pages == null) {
+                f
+                  ..content = normalizeContent(read.text)
+                  ..source = ContentSource.ocr;
+              } else if (read.text.trim().isNotEmpty) {
+                // Its text layer plus what its scanned pages say.
+                f.content = normalizeContent('${f.content}\n\n${read.text}');
+              }
               f
-                ..content = normalizeContent(read.text)
                 ..labels = read.labels
-                ..source = ContentSource.ocr
                 ..status = IndexStatus.indexed;
+              ocrPagesOf.remove(f);
               engine.upsert(f);
             } on TimeoutException {
               if (timeUp()) return; // ran out of time – leave it queued
-              f.status = IndexStatus.failed;
+              failOcr(f);
             } catch (_) {
-              f.status = IndexStatus.failed;
+              if (retried.add(f)) {
+                again = true; // one more try straight away
+                retriedCount++;
+                ocrQ.insert(oi, f);
+              } else {
+                failOcr(f);
+              }
             } finally {
               busy--;
               flying(f.ext, -1);
             }
+            if (again) continue;
+            ots
+              ..ocrSecs += ocrClock.elapsedMicroseconds / 1e6
+              ..ocrDone += 1
+              ..ocrLeft -= 1;
             doneWith(f);
+            settleCopies(f, null);
             analysed++;
             pending--;
             bytesDone += f.size;
@@ -910,7 +1457,10 @@ class Indexer {
           }
         }
 
-        if (textQ.isNotEmpty) {
+        // PDF readers: half (rounded down) – the priority queue keeps the larger share.
+        // With one reader it serves the priority queue and helps with PDFs after.
+        pdfLaneCount = pdfQ.isEmpty ? 0 : (textQ.isEmpty ? nWorkers : nWorkers ~/ 2);
+        if (textQ.isNotEmpty || pdfQ.isNotEmpty) {
           final spawned = await Future.wait(
               List.generate(nWorkers, (_) => ExtractWorker.spawn()));
           _workers.addAll(spawned);
@@ -928,7 +1478,6 @@ class Indexer {
         rankTypes(videoQ.map((f) => f.ext));
         videosLeft = videoQ.length;
         var vi = 0;
-        var videoLanes = 0;
         late final Future<void> Function() videoLoop;
         Future<void> videoLane() async {
           videoLanes++;
@@ -1011,10 +1560,10 @@ class Indexer {
         }
 
         final lanes = <Future<void>>[
-          for (final w in List.of(_workers)) textLane(w),
+          for (final (i, w) in List.of(_workers).indexed) textLane(w, pdfFirst: i < pdfLaneCount),
           if (videoQ.isNotEmpty) videoLane(),
           if (images &&
-              (ocrQ.isNotEmpty || (pdfOcr && textQ.any((f) => f.ext == 'pdf'))))
+              (ocrQ.isNotEmpty || (pdfOcr && pdfQ.isNotEmpty)))
             for (var i = 0; i < (ocrReaders ?? ocr.parallelism); i++)
               ocrLaneCounted(),
         ];
@@ -1063,7 +1612,7 @@ class Indexer {
                 }
               }
             } else if (f.needsText) {
-              textQ.add(f);
+              (isBackgroundPdf(f.ext) ? pdfQ : textQ).add(f);
               if (activeWorkers + spawning == 0) lanes.add(newTextLane());
             } else {
               return true; // nothing to read inside – the name is already searchable

@@ -63,8 +63,9 @@ enum VisionOcr {
           result(FlutterError(code: "bad_args", message: "path required", details: nil))
           return
         }
+        let pages = args["pages"] as? [Int]
         queue.async {
-          let text = recognize(path: path)
+          let text = recognize(path: path, pages: pages)
           DispatchQueue.main.async { result(text) }
         }
       case "analyzeImage":
@@ -73,8 +74,9 @@ enum VisionOcr {
           result(FlutterError(code: "bad_args", message: "path required", details: nil))
           return
         }
+        let pages = args["pages"] as? [Int]
         queue.async {
-          let out = analyzeImage(path: path)
+          let out = analyzeImage(path: path, pages: pages)
           DispatchQueue.main.async { result(out) }
         }
       default:
@@ -89,10 +91,10 @@ enum VisionOcr {
   /// Close-ups (people, salient objects) are classified too – at most this many.
   private static let maxCrops = 3
 
-  private static func analyzeImage(path: String) -> [String: Any] {
+  private static func analyzeImage(path: String, pages: [Int]? = nil) -> [String: Any] {
     let url = URL(fileURLWithPath: path)
     if url.pathExtension.lowercased() == "pdf" {
-      return ["text": recognizePdf(url: url), "labels": [[Any]]()]
+      return ["text": recognizePdf(url: url, pages: pages), "labels": [[Any]]()]
     }
     return autoreleasepool {
       guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
@@ -202,13 +204,14 @@ enum VisionOcr {
     return request
   }
 
-  /// Max pages read from a scanned / image-only PDF.
-  private static let maxPdfPages = 30
+  /// Max pages read from one scanned PDF – a guard against runaway files only, never a
+  /// shortcut (30 pages left the rest of long scans unsearchable).
+  private static let maxPdfPages = 2000
 
-  private static func recognize(path: String) -> String {
+  private static func recognize(path: String, pages: [Int]? = nil) -> String {
     let url = URL(fileURLWithPath: path)
     if url.pathExtension.lowercased() == "pdf" {
-      return recognizePdf(url: url)
+      return recognizePdf(url: url, pages: pages)
     }
     return autoreleasepool {
       guard let src = CGImageSourceCreateWithURL(url as CFURL, nil), let image = decode(src) else { return "" }
@@ -216,13 +219,17 @@ enum VisionOcr {
     }
   }
 
-  /// Scanned or image-only PDFs have no text layer: render each page and read it.
-  private static func recognizePdf(url: URL) -> String {
+  /// Pages without a text layer: render each and read it. [only]: 0-based pages to read
+  /// (the scanned pages of a PDF that has text elsewhere); nil reads every page.
+  private static func recognizePdf(url: URL, pages only: [Int]? = nil) -> String {
     guard let doc = CGPDFDocument(url as CFURL), doc.numberOfPages > 0 else { return "" }
+    let wanted = (only ?? Array(0..<doc.numberOfPages))
+      .filter { $0 >= 0 && $0 < doc.numberOfPages }
+      .prefix(maxPdfPages)
     var pages: [String] = []
-    for i in 1...min(doc.numberOfPages, maxPdfPages) {
+    for i in wanted {
       autoreleasepool {
-        guard let page = doc.page(at: i), let image = render(page) else { return }
+        guard let page = doc.page(at: i + 1), let image = render(page) else { return }
         let text = read(image)
         if !text.isEmpty { pages.append(text) }
       }

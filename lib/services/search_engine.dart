@@ -241,17 +241,27 @@ class SearchEngine {
 
   /// [ext]: list only files with this extension (lower case, no dot) – one file type.
   /// [exts]: the file types that may be searched at all (those fully analysed).
-  /// [keywords]: two or more keywords search FILE NAMES only – a file is listed when its
-  /// name holds every keyword, anywhere and in any order, spaces and special characters
-  /// ignored ("SwiftUI" + "Guide" finds "SwiftUI _6_ Week _ Guide.pdf").
+  /// [keywords]: two or more keywords – a file is listed when EVERY keyword is in its
+  /// name or in the text inside it, anywhere and in any order ("SwiftUI" + "Guide" finds
+  /// "SwiftUI _6_ Week _ Guide.pdf"; "forecast" + "contract" finds a report whose text
+  /// has both). Names compare without spaces and special characters; in the text, the
+  /// words of a keyword may be split by spaces, line breaks or punctuation. Files whose
+  /// name holds every keyword are listed first.
   _Run? _begin(String query, Set<FileKind>? kinds, String? under, String? ext, Set<String>? exts, int limit,
       [List<String>? keywords]) {
     final keys = [for (final k in keywords ?? const <String>[]) matchKey(k)].where((k) => k.isNotEmpty).toSet().toList();
     if (keys.length >= 2 && _ids.isNotEmpty) {
       final words = [for (final k in keywords!) if (matchKey(k).isNotEmpty) k.trim()];
-      return _Run(this, RegExp(words.map(RegExp.escape).join('|'), caseSensitive: false, unicode: true), null,
-          words.join(' '), words, _Candidates(this, const []), kinds, under, ext, exts, limit,
-          objCand: const {}, objKeys: const {}, nameKeys: keys);
+      String textPattern(String k) {
+        final w = rawWords(k).toList();
+        return w.isEmpty ? RegExp.escape(k) : w.map(RegExp.escape).join(r'[^\p{L}\p{M}\p{N}]*');
+      }
+
+      final keyRes = [for (final k in words) RegExp(textPattern(k), caseSensitive: false, unicode: true)];
+      return _Run(this, RegExp(words.map(textPattern).join('|'), caseSensitive: false, unicode: true), null,
+          words.join(' '), words, _Candidates(this, [for (final k in words) ...rawWords(k)]), kinds, under, ext, exts,
+          limit,
+          objCand: const {}, objKeys: const {}, nameKeys: keys, keyRes: keyRes);
     }
     final q = query.trim();
     if (q.isEmpty || _ids.isEmpty) return null;
@@ -458,7 +468,7 @@ class _Candidates {
 /// One search in progress: scans names, then confirms candidate files' text, in slices.
 class _Run {
   _Run(this.e, this.re, this.single, this.query, this.toks, this.candidates, this.kinds, this.under, this.ext, this.exts, this.limit,
-      {required this.objCand, required this.objKeys, this.nameKeys})
+      {required this.objCand, required this.objKeys, this.nameKeys, this.keyRes})
       : qLower = toks.isEmpty ? query.toLowerCase() : toks.join(' ').toLowerCase(),
         typedExt = _typedExt(query);
 
@@ -477,7 +487,8 @@ class _Run {
   final SearchEngine e;
   final RegExp re;
   final String? single; // one typed word → fast plain "contains" on names
-  final List<String>? nameKeys; // keyword search: names holding every key (see [matchKey])
+  final List<String>? nameKeys; // keyword search: each key, as names are compared (see [matchKey])
+  final List<RegExp>? keyRes; // the same keywords, as found in a file's text
   final String query;
   final List<String> toks;
   final _Candidates candidates; // built in slices – a keystroke never blocks typing
@@ -526,10 +537,22 @@ class _Run {
   bool _nameHas(IndexedFile f) {
     final keys = nameKeys;
     if (keys != null) {
+      // Any keyword in the name: checked in full right here, since the others may be in
+      // its text (the word index below only finds files whose text has every keyword).
       final n = f.nameKey;
-      return keys.every(n.contains);
+      return keys.any(n.contains);
     }
     return single != null ? f.nameLower.contains(single!) : re.hasMatch(f.name);
+  }
+
+  /// Keyword search: every keyword is in the file's name or in its text.
+  bool _allKeys(IndexedFile f) {
+    final keys = nameKeys!, res = keyRes!;
+    final n = f.nameKey;
+    for (var i = 0; i < keys.length; i++) {
+      if (!n.contains(keys[i]) && (f.content.isEmpty || !res[i].hasMatch(f.content))) return false;
+    }
+    return true;
   }
 
   /// Does a slice of work; returns true when finished. [slice] null = run to the end.
@@ -544,6 +567,16 @@ class _Run {
       final f = docs[id];
       if (f != null && _inScope(f) && _nameHas(f)) {
         seen.add(id);
+        if (nameKeys != null) {
+          if (_allKeys(f)) {
+            final allInName = nameKeys!.every(f.nameKey.contains);
+            final inText = f.content.isNotEmpty && re.hasMatch(f.content);
+            _add(_Found(f, SearchEngine._score(f, allInName, inText, re, qLower, now), allInName, inText));
+            _textIds.add(id);
+          }
+          if ((id & 1023) == 0 && out()) return false;
+          continue;
+        }
         // One typed character searches names only – reading the text of the 100 000+
         // files whose names have it would be wasted work.
         final inContent = nameKeys == null && !_namesOnly && f.content.isNotEmpty && re.hasMatch(f.content);
@@ -555,9 +588,6 @@ class _Run {
       }
       if ((id & 1023) == 0 && out()) return false;
     }
-
-    // Keyword search looks at file names only.
-    if (nameKeys != null) return true;
 
     // One typed character: file names only. Nearly every file's text has it, so
     // checking them all would be slow and the list useless.
@@ -599,7 +629,7 @@ class _Run {
     while (_ci < list.length) {
       final f = docs[list[_ci++]];
       if (f == null) continue;
-      if (re.hasMatch(f.content)) {
+      if (nameKeys != null ? _allKeys(f) : re.hasMatch(f.content)) {
         final id = e._ids[f.path]!;
         final objs = objCand.contains(id) ? _matchedLabels(f) : const <ImageLabel>[];
         _add(_Found(f, SearchEngine._score(f, false, true, re, qLower, now) + _objScore(objs), false, true,
@@ -651,6 +681,8 @@ class _Run {
         final ea = a.f.ext == te, eb = b.f.ext == te;
         if (ea != eb) return ea ? -1 : 1;
       }
+      // Keyword search: files whose name holds every keyword first, of any kind.
+      if (nameKeys != null && a.inName != b.inName) return a.inName ? -1 : 1;
       final g = a.group.compareTo(b.group);
       return g != 0 ? g : b.score.compareTo(a.score);
     }

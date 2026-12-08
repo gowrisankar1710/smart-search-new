@@ -24,7 +24,8 @@ const _archiveExt = {'zip', 'rar', '7z', 'tar', 'gz', 'tgz', 'bz2', 'xz', 'iso',
 
 const _zipOfficeExt = {'docx', 'docm', 'dotx', 'pptx', 'xlsx', 'xlsm', 'odt', 'ods', 'odp'};
 const _legacyBinaryExt = {'doc', 'xls', 'ppt'};
-/// Archives whose list of files inside is read and made searchable (not their contents).
+/// Archives whose contents are read: the names of the files inside, and for .zip the
+/// text of the supported documents inside too (.rar: names only – no RAR decompressor).
 const listedArchiveExtensions = <String>{'zip', 'rar'};
 const _contentExt = {
   'pdf', 'rtf', ..._zipOfficeExt, ..._legacyBinaryExt, ...textExtensions, ...listedArchiveExtensions,
@@ -76,7 +77,8 @@ const subtitleExtensions = <String>{'srt', 'vtt'};
 /// Relative CPU cost per byte of extracting text. Feeds the indexer's speed model.
 double extractionCostFactor(String ext) {
   if (ext == 'pdf') return 6;
-  if (listedArchiveExtensions.contains(ext)) return 0.01; // headers only
+  if (ext == 'rar') return 0.01; // headers only
+  if (ext == 'zip') return 2; // the documents inside are unpacked and read
   if (_zipOfficeExt.contains(ext)) return 3;
   if (_legacyBinaryExt.contains(ext)) return 2;
   return 1;
@@ -150,18 +152,25 @@ int typeTier(String ext) {
   }
 }
 
-/// File types analysed first, in this order; every other type follows (see [typeOrder]).
+/// File types analysed first, in this order, in parallel; every other type follows
+/// once they are all done (see [typeOrder]). PDFs are not among them: they have a
+/// queue and readers of their own that run alongside from the start ([isBackgroundPdf]).
 const priorityExtensions = <String>[
-  'pdf', 'docx', 'xlsx', 'pptx', 'csv', 'txt', 'html', 'rar', 'json', 'xml', 'zip',
+  'docx', 'xlsx', 'pptx', 'csv', 'txt', 'html', 'rar', 'json', 'xml', 'zip',
 ];
+
+/// PDFs are analysed in a queue of their own, from the start and alongside everything
+/// else – never holding up the priority types or the others.
+bool isBackgroundPdf(String ext) => ext == 'pdf';
 final _priorityRank = {for (var i = 0; i < priorityExtensions.length; i++) priorityExtensions[i]: i};
 
-/// One of the 11 [priorityExtensions]: analysed before any other type is started.
+/// One of the 10 [priorityExtensions]: analysed before any other type except PDF.
 bool isPriorityType(String ext) => _priorityRank.containsKey(ext);
 
 /// Position of [ext] in the analysis order: [priorityExtensions] first, in their listed
-/// order, then the remaining types by [typeTier].
-int typeOrder(String ext) => _priorityRank[ext] ?? priorityExtensions.length + typeTier(ext);
+/// order, then PDF (read alongside from the start), then the rest by [typeTier].
+int typeOrder(String ext) =>
+    _priorityRank[ext] ?? (isBackgroundPdf(ext) ? priorityExtensions.length : priorityExtensions.length + 1 + typeTier(ext));
 
 /// [files] grouped by extension, one type after another: types in [typeOrder], and
 /// within the same place the type that is quickest to read in full ([cost] summed) first – so the
