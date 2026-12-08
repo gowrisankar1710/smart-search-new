@@ -682,12 +682,12 @@ class Indexer {
         var batchSize = 6;
         var qi = 0;
 
-        // ---- strictly one file type at a time (see [priorityExtensions]) ----
-        // The current type is the first, in analysis order, with files still queued or
-        // being read – by the text readers or OCR (scanned PDFs count as .pdf until their
-        // pages are read). Every lane reads only that type; the next type starts once
-        // the current one is completely analysed.
-        final inFlight = <String, int>{};
+        // ---- the priority types first, every other type after them ----
+        // Group 0 is the 11 types of [priorityExtensions]; group 1 is every other type.
+        // All lanes (text readers and OCR) read group 0 together, in priority order and
+        // in parallel. No file of group 1 – images included – is touched until every
+        // group 0 file is analysed (scanned PDFs count until their pages are read).
+        final inFlight = <String, int>{}; // files being read now, per type
         void flying(String ext, int n) {
           final v = (inFlight[ext] ?? 0) + n;
           if (v <= 0) {
@@ -704,21 +704,23 @@ class Indexer {
           return null;
         }
 
-        int typeKey(String e) => typeOrder(e) * 100000 + (typeRank[e] ?? 99999);
-        String? currentType() {
-          String? best;
+        int groupOf(String ext) => isPriorityType(ext) ? 0 : 1;
+
+        /// The group being read: 0 while any priority file is queued or being read.
+        int? currentGroup() {
+          int? g;
           for (final e in [headType(textQ, qi), headType(ocrQ, oi), ...inFlight.keys]) {
-            if (e != null && (best == null || typeKey(e) < typeKey(best))) best = e;
+            if (e != null && (g == null || groupOf(e) < g)) g = groupOf(e);
           }
-          return best;
+          return g;
         }
 
         var ocrRunning = 0; // OCR lanes alive
-        var textBlocked = false; // the last empty batch waits for another type to finish
+        var textBlocked = false; // the last empty batch waits for the priority types
 
         List<IndexedFile> takeBatch() {
           final out = <IndexedFile>[];
-          final cur = currentType();
+          final cur = currentGroup();
           textBlocked = false;
           while (qi < textQ.length && out.length < batchSize) {
             final f = textQ[qi];
@@ -726,9 +728,9 @@ class Indexer {
               qi++;
               continue;
             }
-            if (f.ext != cur) {
-              // Another type is still being read (by OCR, say): wait for it. Without an
-              // OCR lane left to finish it, carry on rather than wait forever.
+            if (groupOf(f.ext) != cur) {
+              // Priority files are still being read (by OCR, say): wait for them. Without
+              // an OCR lane left to finish them, carry on rather than wait forever.
               if (out.isEmpty && (ocrRunning > 0 || inFlight.isNotEmpty)) textBlocked = true;
               if (out.isNotEmpty || textBlocked) break;
             }
@@ -866,9 +868,9 @@ class Indexer {
             }
             final next = ocrQ[oi];
             if (next.status == IndexStatus.pending &&
-                next.ext != currentType() &&
+                groupOf(next.ext) != currentGroup() &&
                 (activeWorkers > 0 || inFlight.isNotEmpty)) {
-              // An earlier type is still being read: its turn first.
+              // Priority files are still being read: images wait until they are done.
               await Future<void>.delayed(const Duration(milliseconds: 60));
               continue;
             }

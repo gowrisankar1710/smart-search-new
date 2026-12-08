@@ -45,6 +45,10 @@ void main() {
     ];
     final (ordered, types) = groupByType(files, (f) => extensionOf(f.$1), (f) => f.$2);
     expect(types, ['docx', 'txt', 'jpg', 'dart']);
+    // The 11 priority types are handed out first, in their listed order.
+    final (_, prio) = groupByType(
+        ['zip', 'png', 'md', 'xml', 'json', 'rar', 'html', 'txt', 'csv', 'pptx', 'xlsx', 'docx', 'pdf'], (e) => e, (_) => 1.0);
+    expect(prio, [...priorityExtensions, 'md', 'png']);
     // Within a type the given order is kept.
     expect(ordered.map((f) => f.$1), ['report.docx', 'a.txt', 'b.txt', 'notes.txt', 'photo.jpg', 'main.dart']);
     expect(typeLabel('pdf'), '.pdf');
@@ -141,7 +145,7 @@ void main() {
     expect(one.extCounts, {'txt': 1, 'md': 1});
   });
 
-  test('priority types are analysed strictly one after another, with several readers', () async {
+  test('the 11 priority types are analysed before any other type, with several readers', () async {
     final dir = await Directory.systemTemp.createTemp('prio');
     addTearDown(() => dir.delete(recursive: true));
     void make(String ext, int n, String body) {
@@ -174,11 +178,14 @@ void main() {
       maxWorkers: 4,
     );
 
-    final runs = <String>[];
-    for (final e in engine.read) {
-      if (runs.isEmpty || runs.last != e) runs.add(e);
-    }
-    // .csv … .zip in the priority order, then the other types; each finished before the next.
-    expect(runs, ['csv', 'txt', 'html', 'json', 'xml', 'zip', 'md', 'png']);
+    final read = engine.read;
+    // Every file of the 11 priority types is read before any other type is started –
+    // images included. (Within them readers work in parallel, so which finishes first
+    // varies; the order they are handed out in is checked by groupByType's test.)
+    final lastPriority = read.lastIndexWhere(isPriorityType);
+    final firstOther = read.indexWhere((e) => !isPriorityType(e));
+    expect(lastPriority, lessThan(firstOther), reason: '$read');
+    expect(read.where(isPriorityType).length, 6 + 8 + 6 + 6 + 6 + 1);
+    expect(read.skip(lastPriority + 1).toSet(), {'md', 'png'});
   });
 }

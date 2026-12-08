@@ -156,6 +156,9 @@ const priorityExtensions = <String>[
 ];
 final _priorityRank = {for (var i = 0; i < priorityExtensions.length; i++) priorityExtensions[i]: i};
 
+/// One of the 11 [priorityExtensions]: analysed before any other type is started.
+bool isPriorityType(String ext) => _priorityRank.containsKey(ext);
+
 /// Position of [ext] in the analysis order: [priorityExtensions] first, in their listed
 /// order, then the remaining types by [typeTier].
 int typeOrder(String ext) => _priorityRank[ext] ?? priorityExtensions.length + typeTier(ext);
