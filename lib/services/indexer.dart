@@ -427,7 +427,9 @@ class Indexer {
           return (typeSeen[a.ext] ?? 0).compareTo(typeSeen[b.ext] ?? 0);
         if (ra == null) return -1;
         if (rb == null) return 1;
-        return ra.compareTo(rb);
+        // The order types are analysed in: one after another (see [typeOrder]).
+        final o = typeOrder(a.ext).compareTo(typeOrder(b.ext));
+        return o != 0 ? o : ra.compareTo(rb);
       });
       return out;
     }
@@ -680,11 +682,57 @@ class Indexer {
         var batchSize = 6;
         var qi = 0;
 
+        // ---- strictly one file type at a time (see [priorityExtensions]) ----
+        // The current type is the first, in analysis order, with files still queued or
+        // being read – by the text readers or OCR (scanned PDFs count as .pdf until their
+        // pages are read). Every lane reads only that type; the next type starts once
+        // the current one is completely analysed.
+        final inFlight = <String, int>{};
+        void flying(String ext, int n) {
+          final v = (inFlight[ext] ?? 0) + n;
+          if (v <= 0) {
+            inFlight.remove(ext);
+          } else {
+            inFlight[ext] = v;
+          }
+        }
+
+        String? headType(List<IndexedFile> q, int from) {
+          for (var i = from; i < q.length; i++) {
+            if (q[i].status == IndexStatus.pending) return q[i].ext;
+          }
+          return null;
+        }
+
+        int typeKey(String e) => typeOrder(e) * 100000 + (typeRank[e] ?? 99999);
+        String? currentType() {
+          String? best;
+          for (final e in [headType(textQ, qi), headType(ocrQ, oi), ...inFlight.keys]) {
+            if (e != null && (best == null || typeKey(e) < typeKey(best))) best = e;
+          }
+          return best;
+        }
+
+        var ocrRunning = 0; // OCR lanes alive
+        var textBlocked = false; // the last empty batch waits for another type to finish
+
         List<IndexedFile> takeBatch() {
           final out = <IndexedFile>[];
+          final cur = currentType();
+          textBlocked = false;
           while (qi < textQ.length && out.length < batchSize) {
-            final f = textQ[qi++];
-            if (f.status != IndexStatus.pending) continue;
+            final f = textQ[qi];
+            if (f.status != IndexStatus.pending) {
+              qi++;
+              continue;
+            }
+            if (f.ext != cur) {
+              // Another type is still being read (by OCR, say): wait for it. Without an
+              // OCR lane left to finish it, carry on rather than wait forever.
+              if (out.isEmpty && (ocrRunning > 0 || inFlight.isNotEmpty)) textBlocked = true;
+              if (out.isNotEmpty || textBlocked) break;
+            }
+            qi++;
             if (f.size > maxExtractBytes(f.ext)) {
               f.status = IndexStatus.nameOnly;
               pending--;
@@ -698,6 +746,7 @@ class Indexer {
             }
             out.add(f);
           }
+          if (out.isNotEmpty) flying(out.first.ext, out.length);
           return out;
         }
 
@@ -707,6 +756,10 @@ class Indexer {
             while (!timeUp()) {
               final batch = takeBatch();
               if (batch.isEmpty) {
+                if (textBlocked) {
+                  await Future<void>.delayed(const Duration(milliseconds: 40));
+                  continue;
+                }
                 if (!keepWaiting()) return;
                 await Future<void>.delayed(const Duration(milliseconds: 250));
                 continue;
@@ -719,10 +772,16 @@ class Indexer {
                   [for (final f in batch) f.ext],
                   deadline?.millisecondsSinceEpoch ?? 8640000000000000,
                 ));
+              } catch (_) {
+                flying(batch.first.ext, -batch.length);
+                rethrow;
               } finally {
                 busy--;
               }
-              if (_cancelled && deadline == null) return;
+              if (_cancelled && deadline == null) {
+                flying(batch.first.ext, -batch.length);
+                return;
+              }
               final byPath = {for (final f in batch) f.path: f};
               var micros = 0;
               var doneUnits = 0.0;
@@ -780,6 +839,8 @@ class Indexer {
                 bytesDone += f.size;
                 current = f.path;
               }
+              // Scanned PDFs handed to OCR above are queued there now: .pdf stays current.
+              flying(batch.first.ext, -batch.length);
               if (micros > 0 && results.isNotEmpty) {
                 final speed = doneUnits / (micros / 1e6);
                 unitsPerSecPerWorker = unitsPerSecPerWorker * 0.6 + speed * 0.4;
@@ -803,6 +864,14 @@ class Indexer {
               await Future<void>.delayed(const Duration(milliseconds: 150));
               continue;
             }
+            final next = ocrQ[oi];
+            if (next.status == IndexStatus.pending &&
+                next.ext != currentType() &&
+                (activeWorkers > 0 || inFlight.isNotEmpty)) {
+              // An earlier type is still being read: its turn first.
+              await Future<void>.delayed(const Duration(milliseconds: 60));
+              continue;
+            }
             final f = ocrQ[oi++];
             if (f.status != IndexStatus.pending) continue;
             final left = remainingTime();
@@ -814,6 +883,7 @@ class Indexer {
               final limit = Duration(
                   seconds: f.ext == 'pdf' ? 120 : 20); // PDFs: many pages
               final cap = left < limit ? left : limit;
+              flying(f.ext, 1);
               final read = await ocr.analyzeImage(f.path).timeout(cap);
               f
                 ..content = normalizeContent(read.text)
@@ -828,6 +898,7 @@ class Indexer {
               f.status = IndexStatus.failed;
             } finally {
               busy--;
+              flying(f.ext, -1);
             }
             doneWith(f);
             analysed++;
@@ -928,10 +999,12 @@ class Indexer {
         var ocrLanes = 0;
         Future<void> ocrLaneCounted() async {
           ocrLanes++;
+          ocrRunning++;
           try {
             await ocrLane();
           } finally {
             ocrLanes--;
+            ocrRunning--;
           }
         }
 

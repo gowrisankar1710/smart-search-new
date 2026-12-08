@@ -1,5 +1,7 @@
 import 'dart:io';
 
+import 'package:archive/archive.dart';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:smart_file_search/core/file_types.dart';
 import 'package:smart_file_search/core/indexed_file.dart';
@@ -137,5 +139,46 @@ void main() {
     final one = engine.find('plan', ext: 'md', exts: {'txt', 'md'});
     expect(one.hits, hasLength(1));
     expect(one.extCounts, {'txt': 1, 'md': 1});
+  });
+
+  test('priority types are analysed strictly one after another, with several readers', () async {
+    final dir = await Directory.systemTemp.createTemp('prio');
+    addTearDown(() => dir.delete(recursive: true));
+    void make(String ext, int n, String body) {
+      for (var i = 0; i < n; i++) {
+        File('${dir.path}/f_${ext}_$i.$ext').writeAsStringSync('$body $i');
+      }
+    }
+
+    // Created in reverse order, so disk order gives no help.
+    make('md', 5, '# notes');
+    make('xml', 6, '<a>x</a>');
+    make('json', 6, '{"k": 1}');
+    make('html', 6, '<p>page</p>');
+    make('txt', 8, 'plain text');
+    make('csv', 6, 'a,b,c');
+    for (var i = 0; i < 3; i++) {
+      File('${dir.path}/img_$i.png').writeAsBytesSync([1, 2, 3]);
+    }
+    final zip = Archive()..addFile(ArchiveFile('inside/report.pdf', 3, [1, 2, 3]));
+    File('${dir.path}/bundle.zip').writeAsBytesSync(ZipEncoder().encode(zip)!);
+
+    final engine = _RecordingEngine();
+    // Images are read instantly: an image lane not waiting its turn would read them first.
+    final indexer = Indexer(IndexStore(), engine, _FakeOcrEngine());
+    await indexer.run(
+      roots: [ScanRoot(dir.path, 'Test')],
+      skipPaths: const [],
+      onProgress: (_) {},
+      videos: false,
+      maxWorkers: 4,
+    );
+
+    final runs = <String>[];
+    for (final e in engine.read) {
+      if (runs.isEmpty || runs.last != e) runs.add(e);
+    }
+    // .csv … .zip in the priority order, then the other types; each finished before the next.
+    expect(runs, ['csv', 'txt', 'html', 'json', 'xml', 'zip', 'md', 'png']);
   });
 }

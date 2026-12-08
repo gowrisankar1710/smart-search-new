@@ -510,17 +510,25 @@ class _TypeRow extends StatelessWidget {
                     overflow: TextOverflow.ellipsis,
                     style: tt.labelLarge?.copyWith(fontWeight: FontWeight.w700)),
               ),
-              if (state == _TypeState.reading)
-                Text('${(t.fraction * 100).floor()}%',
+              // How much of this type is analysed: 0 % waiting, live while read, 100 % ready.
+              if (state != _TypeState.found)
+                Text('${state == _TypeState.later ? 0 : (t.fraction * 100).floor()}%',
                     style: tt.labelMedium?.copyWith(
                       fontWeight: FontWeight.w800,
-                      color: _brand,
+                      color: switch (state) {
+                        _TypeState.ready => _green,
+                        _TypeState.reading => _brand,
+                        _ => cs.onSurfaceVariant,
+                      },
                       fontFeatures: const [FontFeature.tabularFigures()],
                     )),
             ]),
             const SizedBox(height: 4),
-            if (state == _TypeState.reading) ...[
-              _Bar(value: t.fraction, color: _brand),
+            if (state != _TypeState.found) ...[
+              _Bar(
+                value: state == _TypeState.later ? 0 : t.fraction,
+                color: state == _TypeState.ready ? _green : _brand,
+              ),
               const SizedBox(height: 4),
             ],
             Text(detail,
