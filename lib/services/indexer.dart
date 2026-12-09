@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:path/path.dart' as p;
 
@@ -8,6 +9,7 @@ import '../core/constants.dart';
 import '../core/file_types.dart';
 import '../core/indexed_file.dart';
 import '../core/text_tools.dart';
+import 'analysis_log.dart';
 import 'extract_worker.dart';
 import 'file_scan.dart';
 import 'index_store.dart';
@@ -441,16 +443,22 @@ Future<String?> _fingerprint(String path, int size) async {
   try {
     raf = await File(path).open();
     const chunk = 64 * 1024;
-    int fnv(List<int> b) {
+    // 8 bytes per step, not 1: the same bytes compared, an eighth of the work.
+    int fnv(Uint8List b) {
       var h = 0xcbf29ce484222325;
-      for (final x in b) {
-        h = (h ^ x) * 0x100000001b3;
+      final data = ByteData.sublistView(b);
+      final words = b.length >> 3;
+      for (var i = 0; i < words; i++) {
+        h = (h ^ data.getUint64(i << 3, Endian.little)) * 0x100000001b3;
+      }
+      for (var i = words << 3; i < b.length; i++) {
+        h = (h ^ b[i]) * 0x100000001b3;
       }
       return h;
     }
 
     final head = await raf.read(chunk);
-    var tail = const <int>[];
+    var tail = Uint8List(0);
     if (size > chunk) {
       await raf.setPosition(max(chunk, size - chunk));
       tail = await raf.read(chunk);
@@ -462,6 +470,18 @@ Future<String?> _fingerprint(String path, int size) async {
     await raf?.close();
   }
 }
+
+/// A file name as copies share it: lower case, without its extension and without the
+/// endings copies get – "Report (1).pdf", "Report - Copy.pdf", "Report copy 2.pdf" and
+/// "Report.pdf" all give "report".
+String copyName(String name) {
+  var n = name.toLowerCase();
+  final dot = n.lastIndexOf('.');
+  if (dot > 0) n = n.substring(0, dot);
+  return n.replaceFirst(_copySuffix, '').trim();
+}
+
+final _copySuffix = RegExp(r'(\s*\(\d+\)|\s*-\s*copy(\s*\(\d+\))?|\s+copy(\s+\d+)?)+$');
 
 class Indexer {
   Indexer(this.store, this.engine, this.ocr, {VideoAnalyzer? video})
@@ -687,21 +707,28 @@ class Indexer {
     var workLeft = <String, double>{};
     var workLeftAt = -100000;
     var ocrLaneCount = 1;
-    double globalSecsPerUnit() {
-      var w = 0.0, u = 0.0;
-      for (final t in typeStats.values) {
-        w += t.workSecs;
-        u += t.doneUnits;
-      }
-      return u > 0 && w > 0 ? w / u : 1 / (3.0 * 1024 * 1024);
-    }
+    // Sums over every type, worked out once per progress update (see [typeSnapshot]):
+    // once per type, they made each update cost types² – 13 million steps with 3,600.
+    double? secsPerUnitNow;
+    (double, int)? ocrNow;
+    double globalSecsPerUnit() => secsPerUnitNow ??= () {
+          var w = 0.0, u = 0.0;
+          for (final t in typeStats.values) {
+            w += t.workSecs;
+            u += t.doneUnits;
+          }
+          return u > 0 && w > 0 ? w / u : 1 / (3.0 * 1024 * 1024);
+        }();
 
     double globalOcrSecs(String ext) {
-      var w = 0.0, n = 0;
-      for (final t in typeStats.values) {
-        w += t.ocrSecs;
-        n += t.ocrDone;
-      }
+      final (w, n) = ocrNow ??= () {
+        var w = 0.0, n = 0;
+        for (final t in typeStats.values) {
+          w += t.ocrSecs;
+          n += t.ocrDone;
+        }
+        return (w, n);
+      }();
       return n >= 2 ? w / n : (ext == 'pdf' ? 8.0 : 1.5);
     }
 
@@ -740,6 +767,8 @@ class Indexer {
     }
 
     List<TypeProgress> typeSnapshot() {
+      secsPerUnitNow = null;
+      ocrNow = null;
       final out = [
         for (final e in tFiles.entries)
           if (e.value > 0)
@@ -914,6 +943,8 @@ class Indexer {
       ));
     }
 
+    AnalysisLog.watch(true);
+    AnalysisLog.step = 'scan';
     try {
       // ------------------------------------------------------------ 1. discovery
       if (scan) {
@@ -999,17 +1030,38 @@ class Indexer {
         // than standing still: comparing thousands of same-size files takes seconds.
         preparing = true;
         emit(force: true);
+        // Every step is logged with its time (see [AnalysisLog]), and the screen gets a
+        // turn between steps: done in one go, the steps held the window for seconds on a
+        // computer with 400,000 files ("Not Responding").
+        final prepClock = Stopwatch()..start();
+        var stepAt = 0;
+        AnalysisLog.add('analysis: ${store.files.length} files found, scan took ${sw.elapsed.inMilliseconds} ms');
+        AnalysisLog.step = 'prepare: reading queue';
+        Future<void> nextStep(String next) async {
+          AnalysisLog.add('${AnalysisLog.step}: ${prepClock.elapsedMilliseconds - stepAt} ms');
+          stepAt = prepClock.elapsedMilliseconds;
+          AnalysisLog.step = 'prepare: $next';
+          emit();
+          await Future<void>.delayed(Duration.zero);
+        }
+
         final nowMs = DateTime.now().millisecondsSinceEpoch;
         const recentMs = 180 * 24 * 3600 * 1000;
         double units(IndexedFile f) =>
             f.size * extractionCostFactor(f.ext) + 20000;
 
-        final textQ = store.files.values.where((f) => f.needsText).toList()
-          ..sort((a, b) {
-            final ra = nowMs - a.modifiedMs < recentMs ? 0 : 1;
-            final rb = nowMs - b.modifiedMs < recentMs ? 0 : 1;
-            return ra != rb ? ra - rb : units(a).compareTo(units(b));
-          });
+        // Recent files first, then cheapest first. Sorted on a key worked out once per
+        // file, not twice in each of the millions of comparisons a big sort makes.
+        final List<IndexedFile> textQ;
+        {
+          final todo = [for (final f in store.files.values) if (f.needsText) f];
+          final key = [
+            for (final f in todo) (nowMs - f.modifiedMs < recentMs ? 0.0 : 1e15) + units(f),
+          ];
+          final order = List<int>.generate(todo.length, (i) => i)
+            ..sort((a, b) => key[a].compareTo(key[b]));
+          textQ = [for (final i in order) todo[i]];
+        }
         // Recent files first, then smallest first: the most files readable soonest.
         int bySize(IndexedFile a, IndexedFile b) {
           final ra = nowMs - a.modifiedMs < recentMs ? 0 : 1;
@@ -1023,9 +1075,10 @@ class Indexer {
           return true;
         });
         // ---- identical files (one document copied to several folders) are read once.
-        // Only files of the same type and size can be identical; those are compared by
-        // a fingerprint of their first and last 64 KB. A copy of a file read in an
+        // Files of the same type, size and name are compared by a fingerprint of their
+        // first and last 64 KB. A copy of a file read in an
         // earlier run takes its text at once; copies of a file still queued wait for it.
+        await nextStep('finding copies');
         final copiesOf = <IndexedFile, List<IndexedFile>>{};
         void takeCopy(IndexedFile src, IndexedFile c, Map<String, int>? tf) {
           if (c.status != IndexStatus.pending) return;
@@ -1060,14 +1113,21 @@ class Indexer {
           // of them small .json/.plist/.txt – which held reading back for seconds.
           bool worthComparing(IndexedFile f) =>
               f.ext != 'rar' && (extractionCostFactor(f.ext) >= 2 || f.size >= 64 * 1024);
+          // A copy has the same type, size and name ("report.pdf" in Downloads and in
+          // Documents; "report (1).pdf", "report - Copy.pdf"). Requiring the name too
+          // keeps the comparing to real copies – type and size alone sent thousands of
+          // unrelated files to be opened, which held reading back on big disks – and
+          // makes two different files that merely start and end alike never mistaken
+          // for one another.
+          String copyKey(IndexedFile f) => '${f.ext}|${f.size}|${copyName(f.name)}';
           final sameSize = <String, List<IndexedFile>>{};
           for (final f in textQ) {
-            if (worthComparing(f)) (sameSize['${f.ext}|${f.size}'] ??= []).add(f);
+            if (worthComparing(f)) (sameSize[copyKey(f)] ??= []).add(f);
           }
           final readBefore = <String, List<IndexedFile>>{};
           for (final f in store.files.values) {
             if (f.status != IndexStatus.indexed || f.source != ContentSource.text || f.content.isEmpty) continue;
-            final k = '${f.ext}|${f.size}';
+            final k = copyKey(f);
             if (sameSize.containsKey(k)) (readBefore[k] ??= []).add(f);
           }
           // Fingerprint every file that shares a type and size with another, many at a
@@ -1119,6 +1179,7 @@ class Indexer {
           textQ.removeWhere(copies.contains);
         }
 
+        await nextStep('ordering by type');
         // One file type after another, so each type is complete – and searchable in full
         // – as early as possible, instead of every type finishing near the end.
         final (textByType, textTypes) = groupByType(textQ, (f) => f.ext, units);
@@ -1141,6 +1202,7 @@ class Indexer {
 
         rankTypes(textTypes);
 
+        await nextStep('pictures and OCR');
         final ocrOk = await ocr.isAvailable();
         bool ocrSized(IndexedFile f) => f.size <= 30 * 1024 * 1024;
         if (ocrOk && images) {
@@ -1189,6 +1251,7 @@ class Indexer {
         ocrLaneCount = max(1, ocrReaders ?? ocr.parallelism);
         if (!readVideos)
           pending -= store.files.values.where((f) => f.needsVideo).length;
+        await nextStep('counting');
         recountRoots();
 
         analysisClock.start();
@@ -1595,6 +1658,7 @@ class Indexer {
 
         // PDF readers: half (rounded down) – the priority queue keeps the larger share.
         // With one reader it serves the priority queue and helps with PDFs after.
+        await nextStep('starting $nWorkers readers');
         pdfLaneCount = pdfQ.isEmpty ? 0 : (textQ.isEmpty ? nWorkers : nWorkers ~/ 2);
         if (textQ.isNotEmpty || pdfQ.isNotEmpty) {
           final spawned = await Future.wait(
@@ -1603,6 +1667,11 @@ class Indexer {
           if (timeUp()) _stopAll();
         }
         preparing = false; // readers are ready: reading starts now
+        AnalysisLog.add('${AnalysisLog.step}: ${prepClock.elapsedMilliseconds - stepAt} ms');
+        AnalysisLog.add('prepare: ${prepClock.elapsedMilliseconds} ms in all; '
+            '${textQ.length} files to read, ${pdfQ.length} PDFs, ${ocrQ.length} for OCR, '
+            '$prepTotal compared for copies, $duplicateCount copies, ${tFiles.length} types');
+        AnalysisLog.step = 'reading';
         emit(force: true);
         // Videos: background runs only – one can take minutes. Runs that leave them out
         // don't count them as left to read; they stay queued for the next run.
@@ -1772,6 +1841,8 @@ class Indexer {
         }
       }
     } finally {
+      AnalysisLog.watch(false);
+      AnalysisLog.add('analysis: ${_cancelled ? 'stopped' : 'finished'} after ${sw.elapsed.inMilliseconds} ms');
       killTimer?.cancel();
       saveTimer?.cancel();
       _stopAll();

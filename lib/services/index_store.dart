@@ -8,6 +8,7 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import '../core/indexed_file.dart';
+import 'analysis_log.dart';
 
 /// Persists the index (metadata + extracted text) as gzipped JSON lines in app support storage.
 class IndexStore {
@@ -62,6 +63,7 @@ class IndexStore {
     final dir = await getApplicationSupportDirectory();
     await dir.create(recursive: true);
     _file = File(p.join(dir.path, _name));
+    await AnalysisLog.open(dir.path);
     final old = File(p.join(dir.path, _oldName));
     try {
       if (await _file!.exists()) {

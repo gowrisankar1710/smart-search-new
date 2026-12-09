@@ -23,6 +23,7 @@ class DetailPanel extends StatelessWidget {
   final AppController controller;
 
   /// Shown with the overview when no result is selected: the file types on this computer.
+  /// A sliver, so only the rows on screen are built (thousands of types are common).
   final Widget? types;
 
   @override
@@ -260,7 +261,10 @@ class _Overview extends StatelessWidget {
     final s = controller.stats;
     final reading = controller.showReading;
     final pct = s.total == 0 || !reading ? 1.0 : s.read / s.total;
-    return ListView(padding: const EdgeInsets.all(20), children: [
+    return CustomScrollView(slivers: [
+      SliverPadding(
+        padding: EdgeInsets.fromLTRB(20, 20, 20, types == null ? 20 : 0),
+        sliver: SliverList.list(children: [
       const _Section('Your index'),
       Container(
         padding: const EdgeInsets.all(16),
@@ -294,7 +298,10 @@ class _Overview extends StatelessWidget {
       ),
       const SizedBox(height: 22),
       const _Section('File types'),
-      if (types != null) types!,
+        ]),
+      ),
+      // Built lazily: with 3,600 types every row built each second froze the panel.
+      if (types != null) SliverPadding(padding: const EdgeInsets.fromLTRB(20, 0, 20, 20), sliver: types!),
     ]);
   }
 }

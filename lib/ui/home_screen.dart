@@ -918,7 +918,7 @@ class _TypeRow extends StatelessWidget {
 }
 
 /// Right-hand panel (where the tips were): every file type found on this computer, ✓ when
-/// fully analysed and searchable, dimmed while still being analysed. A plain list.
+/// fully analysed and searchable, dimmed while still being analysed. A lazy sliver list.
 class _PanelTypes extends StatelessWidget {
   const _PanelTypes({required this.types, this.etas = const {}});
   final List<TypeCount> types;
@@ -931,21 +931,31 @@ class _PanelTypes extends StatelessWidget {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
     if (types.isEmpty) {
-      return Row(children: [
-        SizedBox(width: 13, height: 13, child: CircularProgressIndicator(strokeWidth: 1.6, color: cs.primary)),
-        const SizedBox(width: 8),
-        Expanded(child: Text('Preparing results…', style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant))),
-      ]);
+      return SliverToBoxAdapter(
+        child: Row(children: [
+          SizedBox(width: 13, height: 13, child: CircularProgressIndicator(strokeWidth: 1.6, color: cs.primary)),
+          const SizedBox(width: 8),
+          Expanded(child: Text('Preparing results…', style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant))),
+        ]),
+      );
     }
     final ready = types.where((t) => t.ready).length;
-    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-      Padding(
-        padding: const EdgeInsets.only(bottom: 6),
-        child: Text('$ready of ${types.length} fully analysed',
-            style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant)),
-      ),
-      for (final t in types) _TypeRow(type: t, count: t.total, eta: etas[t.ext]),
-    ]);
+    // A sliver: only the rows on screen are built – a computer can have thousands of
+    // types, and building every row each second (as times change) froze the panel.
+    return SliverList.builder(
+      itemCount: types.length + 1,
+      itemBuilder: (_, i) {
+        if (i == 0) {
+          return Padding(
+            padding: const EdgeInsets.only(bottom: 6),
+            child: Text('$ready of ${types.length} fully analysed',
+                style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant)),
+          );
+        }
+        final t = types[i - 1];
+        return _TypeRow(type: t, count: t.total, eta: etas[t.ext]);
+      },
+    );
   }
 }
 

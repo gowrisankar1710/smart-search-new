@@ -15,8 +15,10 @@ void main() {
       final ext = ['txt', 'csv', 'json', 'md', 'xml'][i % 5];
       await File('${dir.path}/f$i.$ext').writeAsString('line ${i % 40} ' * (50 + i % 7));
     }
+    // Copies are files of the same type, size and name: report.txt in 1,500 folders.
     for (var i = 0; i < 1500; i++) {
-      await File('${dir.path}/big$i.txt').writeAsString('${(i % 10)}' * 70000);
+      final sub = Directory('${dir.path}/g$i')..createSync();
+      await File('${sub.path}/report.txt').writeAsString('${(i % 10)}' * 70000);
     }
     final sw = Stopwatch()..start();
     var last = 0, lastPhase = '', maxGap = 0, gapAt = '';
@@ -40,7 +42,7 @@ void main() {
     // Same-size files are compared for copies before reading starts; the screen hears
     // about it ("Preparing results…") instead of standing still for seconds.
     expect(sawPreparing, isTrue);
-    expect(prepTotal, 1500, reason: 'only the 70 KB files are compared');
+    expect(prepTotal, 1500, reason: 'only the 70 KB same-named files are compared');
     expect(maxGap, lessThan(1000), reason: 'longest silence at $gapAt');
     expect(end.preparing, isFalse);
     await dir.delete(recursive: true);

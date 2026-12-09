@@ -399,6 +399,8 @@ class _TypePanel extends StatelessWidget {
   }
 }
 
+const _narrowMax = 60;
+
 /// Narrow layout: progress of each file type, one under another.
 class _TypeList extends StatelessWidget {
   const _TypeList({required this.types, required this.scanning});
@@ -410,9 +412,20 @@ class _TypeList extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     if (types.isEmpty) return _ScanSummary(types: types);
+    // This list sits in the page's scroll view and is built whole: with thousands of
+    // types each frame took half a second. The first [_narrowMax] are shown (the types
+    // read first), then how many more there are.
+    final shown = types.take(_narrowMax);
+    final more = types.length - _narrowMax;
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       _SectionLabel(scanning ? 'FILE TYPES FOUND' : 'FILE TYPES'),
-      for (final t in types) _TypeRow(type: t, scanning: scanning),
+      for (final t in shown) _TypeRow(type: t, scanning: scanning),
+      if (more > 0)
+        Padding(
+          padding: const EdgeInsets.only(top: 8, left: 2),
+          child: Text('and ${formatCount(more)} more types',
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(color: Theme.of(context).colorScheme.onSurfaceVariant)),
+        ),
     ]);
   }
 }
