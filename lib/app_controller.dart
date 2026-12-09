@@ -139,6 +139,7 @@ class AppController extends ChangeNotifier {
     _requeueSniffable();
     _upgradeContent();
     _skipBigVideos();
+    _pdfTextOnly();
     _dropWrongWindowsPaths();
     unawaited(_checkSpeech());
     unawaited(_checkEngines());
@@ -225,6 +226,21 @@ class AppController extends ChangeNotifier {
     if (wrong.isNotEmpty) store.dirty = true;
   }
 
+  /// PDFs are read for their text only (see [kPdfOcr]): text an earlier version read
+  /// from their pages with OCR goes, and they are read again for their text layer.
+  void _pdfTextOnly() {
+    if (kPdfOcr) return;
+    for (final f in store.files.values) {
+      if (f.ext == 'pdf' && f.source == ContentSource.ocr) {
+        f
+          ..content = ''
+          ..source = ContentSource.none
+          ..status = IndexStatus.pending;
+        store.dirty = true; // the search index is built from the store right after
+      }
+    }
+  }
+
   void _skipBigVideos() {
     for (final f in store.files.values) {
       if (f.status == IndexStatus.pending && isVideoCandidate(f.ext) && !isReadableVideo(f.ext, f.size)) {
@@ -249,7 +265,7 @@ class AppController extends ChangeNotifier {
       if (f.status != IndexStatus.indexed || f.source != ContentSource.text) continue;
       if (store.contentVersion < 2 && (reread.contains(f.ext) || f.content.length >= 39000)) {
         f.status = IndexStatus.pending;
-      } else if (f.ext == 'pdf' && f.content.trim().length < 20) {
+      } else if (kPdfOcr && f.ext == 'pdf' && f.content.trim().length < 20) {
         // v3: PDF with no text layer → read its pages with OCR.
         f
           ..source = ContentSource.ocr
@@ -257,7 +273,7 @@ class AppController extends ChangeNotifier {
       }
     }
     // Hindi and Tamil: scanned PDFs are read again (images follow kOcrVersion).
-    if (store.contentVersion < (Platform.isWindows ? 9 : 6)) {
+    if (kPdfOcr && store.contentVersion < (Platform.isWindows ? 9 : 6)) {
       for (final f in store.files.values) {
         if (f.ext == 'pdf' && f.source == ContentSource.ocr && f.status == IndexStatus.indexed) {
           f.status = IndexStatus.pending;

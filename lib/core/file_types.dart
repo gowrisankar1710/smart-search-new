@@ -159,6 +159,11 @@ const priorityExtensions = <String>[
   'docx', 'xlsx', 'pptx', 'csv', 'txt', 'html', 'rar', 'json', 'xml', 'zip',
 ];
 
+/// PDFs are read for their text only: no OCR, no page rendered to an image, nothing in
+/// their pictures looked at. A PDF without a text layer (a scan) is marked "No
+/// extractable text" and found by its name. Set to true to OCR scanned pages again.
+const bool kPdfOcr = false;
+
 /// PDFs are analysed in a queue of their own, from the start and alongside everything
 /// else – never holding up the priority types or the others.
 bool isBackgroundPdf(String ext) => ext == 'pdf';

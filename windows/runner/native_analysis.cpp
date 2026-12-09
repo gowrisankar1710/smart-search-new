@@ -90,9 +90,20 @@ void RunInBackground(std::function<void()> work) {
 class ImagePool {
  public:
   static ImagePool& Instance() {
-    static ImagePool* pool = new ImagePool();  // never destroyed: threads run until exit
+    static ImagePool* pool = new ImagePool(Size());  // never destroyed: threads run until exit
     return *pool;
   }
+
+  // Pages of scanned PDFs: a pool of their own. One PDF's pages are read side by side
+  // here, not one after another on the single image thread that took the PDF – a
+  // 200-page scan kept one thread busy for minutes while the others sat idle. Its own
+  // threads, as the image thread that took the PDF waits for its pages.
+  static ImagePool& Pages() {
+    static ImagePool* pool = new ImagePool(Size());
+    return *pool;
+  }
+
+  static unsigned Size() { return (std::max)(2u, (std::min)(4u, std::thread::hardware_concurrency() / 2)); }
 
   void Post(std::function<void()> work) {
     {
@@ -103,8 +114,7 @@ class ImagePool {
   }
 
  private:
-  ImagePool() {
-    const unsigned n = (std::max)(2u, (std::min)(4u, std::thread::hardware_concurrency() / 2));
+  explicit ImagePool(unsigned n) {
     for (unsigned i = 0; i < n; i++) std::thread([this]() { Loop(); }).detach();
   }
 
@@ -538,24 +548,51 @@ std::string OcrPdf(const std::string& path, const std::vector<uint32_t>& only = 
     }
   }
   if (wanted.size() > kMaxPages) wanted.resize(kMaxPages);
-  for (uint32_t i : wanted) {
-    auto page = doc.GetPage(i);
-    const auto size = page.Size();
-    const double long_side = (std::max)(size.Width, size.Height);
-    winrt::Windows::Data::Pdf::PdfPageRenderOptions options;
-    if (long_side > 0) {
-      const double s = 2400.0 / long_side;  // ~2400 px on the long side, like macOS
-      options.DestinationWidth(static_cast<uint32_t>(std::lround(size.Width * s)));
-      options.DestinationHeight(static_cast<uint32_t>(std::lround(size.Height * s)));
+
+  // One page: rendered to an uncompressed bitmap (BMP: PNG was compressed only to be
+  // unpacked again at once), then read. A page that fails leaves only itself out.
+  auto read_page = [doc](uint32_t i) -> std::string {
+    try {
+      auto page = doc.GetPage(i);
+      const auto size = page.Size();
+      const double long_side = (std::max)(size.Width, size.Height);
+      winrt::Windows::Data::Pdf::PdfPageRenderOptions options;
+      options.BitmapEncoderId(wgi::BitmapEncoder::BmpEncoderId());
+      if (long_side > 0) {
+        const double s = 2400.0 / long_side;  // ~2400 px on the long side, like macOS
+        options.DestinationWidth(static_cast<uint32_t>(std::lround(size.Width * s)));
+        options.DestinationHeight(static_cast<uint32_t>(std::lround(size.Height * s)));
+      }
+      wss::InMemoryRandomAccessStream stream;
+      page.RenderToStreamAsync(stream, options).get();
+      stream.Seek(0);
+      return Ocr(Decode(stream, OcrMaxSide()));
+    } catch (...) {
+      return std::string();
     }
-    wss::InMemoryRandomAccessStream stream;
-    page.RenderToStreamAsync(stream, options).get();
-    stream.Seek(0);
-    const std::string text = Ocr(Decode(stream, OcrMaxSide()));
-    if (!text.empty()) {
-      if (!out.empty()) out += "\n\n";
-      out += text;
-    }
+  };
+
+  // The pages are read side by side on the page pool; their text is joined in page order.
+  std::vector<std::string> texts(wanted.size());
+  std::mutex done_mutex;
+  std::condition_variable done_cv;
+  size_t left = wanted.size();
+  for (size_t k = 0; k < wanted.size(); k++) {
+    ImagePool::Pages().Post([&, k]() {
+      std::string text = read_page(wanted[k]);
+      std::lock_guard<std::mutex> lock(done_mutex);
+      texts[k] = std::move(text);
+      if (--left == 0) done_cv.notify_one();
+    });
+  }
+  {
+    std::unique_lock<std::mutex> lock(done_mutex);
+    done_cv.wait(lock, [&]() { return left == 0; });
+  }
+  for (const auto& text : texts) {
+    if (text.empty()) continue;
+    if (!out.empty()) out += "\n\n";
+    out += text;
   }
   return out;
 }

@@ -185,6 +185,16 @@ class _FileDetails extends StatelessWidget {
           ),
         ),
       ],
+      // PDFs are read for their text only: a scan has none, and is found by its name.
+      if (f.noExtractableText) ...[
+        const SizedBox(height: 18),
+        const _Section('Text'),
+        Row(children: [
+          Icon(Icons.text_fields_rounded, size: 16, color: cs.onSurfaceVariant),
+          const SizedBox(width: 6),
+          Text('No extractable text', style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant, fontWeight: FontWeight.w600)),
+        ]),
+      ],
     ]);
   }
 

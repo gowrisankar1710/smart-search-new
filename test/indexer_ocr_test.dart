@@ -30,23 +30,6 @@ void main() {
     expect(engine.find('receipt').hits.single.file.path, image.path);
   });
 
-  test('PDF without a text layer is read with OCR', () async {
-    final dir = await Directory.systemTemp.createTemp('scan_pdf');
-    addTearDown(() => dir.delete(recursive: true));
-    final pdf = File('${dir.path}/GC100.pdf')..writeAsBytesSync([37, 80, 68, 70, 0, 1, 2, 3]); // no text layer
-    final store = IndexStore();
-    final engine = SearchEngine();
-    await Indexer(store, engine, _FakeOcrEngine()).run(
-      roots: [ScanRoot(dir.path, 'test')],
-      skipPaths: const [],
-      onProgress: (_) {},
-    );
-    final f = store.files[pdf.path]!;
-    expect(f.status, IndexStatus.indexed);
-    expect(f.source, ContentSource.ocr);
-    expect(engine.find('receipt total').hits.single.file.path, pdf.path);
-  });
-
   test('quick pass leaves large files for the background run, which reads them', () async {
     final dir = await Directory.systemTemp.createTemp('quick_pass');
     addTearDown(() => dir.delete(recursive: true));

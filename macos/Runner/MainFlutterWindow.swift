@@ -226,15 +226,28 @@ enum VisionOcr {
     let wanted = (only ?? Array(0..<doc.numberOfPages))
       .filter { $0 >= 0 && $0 < doc.numberOfPages }
       .prefix(maxPdfPages)
-    var pages: [String] = []
-    for i in wanted {
-      autoreleasepool {
-        guard let page = doc.page(at: i + 1), let image = render(page) else { return }
-        let text = read(image)
-        if !text.isEmpty { pages.append(text) }
+    // Pages are read side by side – up to 4 at once, each worker with its own copy of the
+    // document – not one after another: a 200-page scan took minutes on one core. The
+    // text is joined in page order.
+    let list = Array(wanted)
+    let workers = min(4, list.count)
+    var texts = [String](repeating: "", count: list.count)
+    let lock = NSLock()
+    DispatchQueue.concurrentPerform(iterations: workers) { w in
+      guard let own = CGPDFDocument(url as CFURL) else { return }
+      var k = w
+      while k < list.count {
+        let text: String = autoreleasepool {
+          guard let page = own.page(at: list[k] + 1), let image = render(page) else { return "" }
+          return read(image)
+        }
+        lock.lock()
+        texts[k] = text
+        lock.unlock()
+        k += workers
       }
     }
-    return pages.joined(separator: "\n\n")
+    return texts.filter { !$0.isEmpty }.joined(separator: "\n\n")
   }
 
   private static func render(_ page: CGPDFPage) -> CGImage? {

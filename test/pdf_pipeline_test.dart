@@ -2,6 +2,7 @@ import 'dart:io';
 import 'dart:ui' show Rect;
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:smart_file_search/core/indexed_file.dart';
 import 'package:smart_file_search/services/index_store.dart';
 import 'package:smart_file_search/services/indexer.dart';
 import 'package:smart_file_search/services/locations.dart';
@@ -55,7 +56,7 @@ void main() {
     expect(r.text, contains('Appendix'));
   });
 
-  test('OCR reads only the pages without text; scanned PDFs every page; text PDFs none', () async {
+  test('PDFs are read for their text only: no OCR, scans marked "No extractable text"', () async {
     final dir = await Directory.systemTemp.createTemp('pdfp');
     addTearDown(() => dir.delete(recursive: true));
     await _pdf('${dir.path}/mixed.pdf', ['Quarterly revenue report for the board', null, 'Appendix with all the tables']);
@@ -74,24 +75,27 @@ void main() {
       maxWorkers: 2,
     );
 
-    expect(ocr.asked.containsKey('text.pdf'), isFalse);
-    expect(ocr.asked['mixed.pdf'], [1]);
-    expect(ocr.asked.containsKey('scan.pdf'), isTrue);
-    expect(ocr.asked['scan.pdf'], isNull, reason: 'every page');
-
-    // The mixed PDF is searchable by its text layer and by what its scanned page says.
+    // OCR is never asked about a PDF, not even for a scan or a page without text.
+    expect(ocr.asked, isEmpty);
     List<String> names(String q) => engine.find(q).hits.map((h) => h.file.name).toList();
     expect(names('revenue'), ['mixed.pdf']);
-    expect(names('signature'), containsAll(['mixed.pdf', 'scan.pdf']));
+    expect(names('appendix'), ['mixed.pdf']);
+    expect(names('signature'), isEmpty, reason: 'what OCR would have read is not read');
+    // Every PDF is done; the scan is found by its name and marked.
+    for (final f in store.files.values) {
+      expect(f.status, IndexStatus.indexed, reason: f.name);
+    }
+    final scan = store.files.values.firstWhere((f) => f.name == 'scan.pdf');
+    expect(scan.noExtractableText, isTrue);
+    expect(store.files.values.firstWhere((f) => f.name == 'text.pdf').noExtractableText, isFalse);
+    expect(names('scan'), ['scan.pdf']);
 
-    // The PDF card's figures: one PDF of each kind, one scanned page OCR'd in the mixed one.
+    // The PDF figures: one of each kind, no page sent to OCR.
     expect(last.pdf.textBased, 1);
     expect(last.pdf.mixed, 1);
     expect(last.pdf.scanned, 1);
-    expect(last.pdf.ocrPages, 1);
+    expect(last.pdf.ocrPages, 0);
     expect(last.pdf.failed, 0);
-    expect(last.pdf.cached, 0);
-    expect(last.pdf.bytesRead, greaterThan(0));
 
     // A second run reads nothing again: all three PDFs are reused from the first.
     await Indexer(store, engine, ocr).run(
@@ -103,5 +107,23 @@ void main() {
     );
     expect(last.pdf.cached, 3);
     expect(last.pdf.read, 0);
+    expect(ocr.asked, isEmpty);
+  });
+
+  test('PDF metadata is searchable', () async {
+    final dir = await Directory.systemTemp.createTemp('pdfmeta');
+    addTearDown(() => dir.delete(recursive: true));
+    final doc = PdfDocument();
+    doc.pages.add().graphics.drawString('Body text of the policy', PdfStandardFont(PdfFontFamily.helvetica, 12),
+        bounds: const Rect.fromLTWH(0, 0, 500, 50));
+    doc.documentInformation
+      ..title = 'Warranty handbook'
+      ..author = 'Meridian Labs';
+    File('${dir.path}/m.pdf').writeAsBytesSync(await doc.save());
+    doc.dispose();
+    final r = extractPdf('${dir.path}/m.pdf');
+    expect(r.text, contains('Body text'));
+    expect(r.text, contains('Warranty handbook'));
+    expect(r.text, contains('Meridian Labs'));
   });
 }

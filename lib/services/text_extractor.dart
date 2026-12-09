@@ -91,6 +91,16 @@ PdfText extractPdf(String path) {
       if (t.replaceAll(_space, '').length < kPdfBlankPageChars) blank.add(i);
       if (t.isNotEmpty) buf.writeln(t);
     }
+    // Its metadata too – title, author, subject, keywords – when its pages have text. A
+    // PDF whose pages have none (a scan) stays empty: "No extractable text".
+    if (buf.toString().trim().isNotEmpty) {
+      try {
+        final info = doc.documentInformation;
+        for (final v in [info.title, info.author, info.subject, info.keywords]) {
+          if (v.trim().isNotEmpty) buf.writeln(v.trim());
+        }
+      } catch (_) {}
+    }
     return PdfText(buf.toString(), blank, count);
   } finally {
     doc.dispose();

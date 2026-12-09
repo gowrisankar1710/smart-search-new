@@ -471,6 +471,8 @@ Future<String?> _fingerprint(String path, int size) async {
   }
 }
 
+String _mb(int bytes) => '${(bytes / 1048576).toStringAsFixed(1)} MB';
+
 /// A file name as copies share it: lower case, without its extension and without the
 /// endings copies get – "Report (1).pdf", "Report - Copy.pdf", "Report copy 2.pdf" and
 /// "Report.pdf" all give "report".
@@ -1241,7 +1243,7 @@ class Indexer {
           ..clear()
           ..addAll(ocrByType);
         rankTypes(ocrTypes);
-        final pdfOcr = ocrOk && ocr.readsPdf;
+        final pdfOcr = kPdfOcr && ocrOk && ocr.readsPdf; // PDFs: text only (see [kPdfOcr])
         for (final f in textQ) {
           statsOf(f.ext).unitsLeft += units(f);
         }
@@ -1470,6 +1472,10 @@ class Indexer {
                   continue;
                 }
                 micros += r.micros;
+                if (r.micros >= 10000000) {
+                  AnalysisLog.add('slow file: text of ${f.path} (${_mb(f.size)}) took '
+                      '${(r.micros / 1e6).toStringAsFixed(1)} s${r.ocrPages == null ? '' : ', ${r.ocrPages!.length} pages without text'}');
+                }
                 doneUnits += units(f);
                 final ts = statsOf(f.ext)
                   ..workSecs += r.micros / 1e6
@@ -1506,7 +1512,7 @@ class Indexer {
                     pdfScanned++;
                   } else if (someBlank) {
                     pdfMixed++;
-                    pdfOcrPages += blankPages.length;
+                    if (pdfOcr) pdfOcrPages += blankPages.length; // OCR'd only with [kPdfOcr]
                   } else {
                     pdfText++;
                   }
@@ -1614,6 +1620,10 @@ class Indexer {
               flying(f.ext, 1);
               final pages = ocrPagesOf[f];
               final read = await ocr.analyzeImage(f.path, pages: pages).timeout(cap);
+              if (ocrClock.elapsedMilliseconds >= 10000) {
+                AnalysisLog.add('slow file: OCR of ${f.path} (${_mb(f.size)}'
+                    '${pages == null ? '' : ', ${pages.length} pages'}) took ${(ocrClock.elapsedMilliseconds / 1000).toStringAsFixed(1)} s');
+              }
               if (pages == null) {
                 f
                   ..content = normalizeContent(read.text)
@@ -1629,6 +1639,7 @@ class Indexer {
               engine.upsert(f);
             } on TimeoutException {
               if (timeUp()) return; // ran out of time – leave it queued
+              AnalysisLog.add('OCR gave up on ${f.path} (${_mb(f.size)}) (time limit reached)');
               failOcr(f);
             } catch (_) {
               if (retried.add(f)) {

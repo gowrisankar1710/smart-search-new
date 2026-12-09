@@ -118,8 +118,13 @@ class IndexedFile {
   /// A PDF without a text layer (scanned / image-only): its pages are read with OCR.
   bool get isScannedPdf => ext == 'pdf' && source == ContentSource.ocr;
 
-  bool get needsText => status == IndexStatus.pending && hasExtractableText(ext) && !isScannedPdf;
-  bool get needsOcr => status == IndexStatus.pending && (isOcrCandidate(ext) || isScannedPdf);
+  // PDFs go to OCR only with [kPdfOcr]; without it a scanned PDF is read for text too.
+  bool get needsText => status == IndexStatus.pending && hasExtractableText(ext) && !(kPdfOcr && isScannedPdf);
+  bool get needsOcr => status == IndexStatus.pending && (isOcrCandidate(ext) || (kPdfOcr && isScannedPdf));
+
+  /// A PDF read for its text that has none (a scan, or pictures only): found by name.
+  bool get noExtractableText =>
+      ext == 'pdf' && status == IndexStatus.indexed && source != ContentSource.ocr && content.trim().isEmpty;
   bool get needsVideo => status == IndexStatus.pending && isReadableVideo(ext, size);
   bool get isPending => needsText || needsOcr || needsVideo;
 
