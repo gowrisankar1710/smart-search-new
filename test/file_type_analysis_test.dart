@@ -50,7 +50,7 @@ void main() {
     // (read by their own readers from the start), then the rest.
     final (_, prio) = groupByType(
         ['zip', 'png', 'md', 'xml', 'json', 'rar', 'html', 'txt', 'csv', 'pptx', 'xlsx', 'docx', 'pdf'], (e) => e, (_) => 1.0);
-    expect(prio, [...priorityExtensions, 'pdf', 'md', 'png']);
+    expect(prio, [...priorityExtensions, 'pdf', 'png', 'md']);
     // Within a type the given order is kept.
     expect(ordered.map((f) => f.$1), ['report.docx', 'a.txt', 'b.txt', 'notes.txt', 'photo.jpg', 'main.dart']);
     expect(typeLabel('pdf'), '.pdf');
@@ -189,6 +189,8 @@ void main() {
     expect(lastPriority, lessThan(firstOther), reason: '$read');
     expect(read.where(isPriorityType).length, 6 + 8 + 6 + 6 + 6 + 1);
     expect(read.skip(lastPriority + 1).toSet(), {'md', 'png'});
+    // .png comes right after the 10 priority types: every .png before any other type.
+    expect(read.lastIndexOf('png'), lessThan(read.indexOf('md')), reason: '$read');
   });
 
   test('identical copies are read once, failures retried once, locked PDFs skipped', () async {

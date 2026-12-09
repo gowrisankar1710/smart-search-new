@@ -152,8 +152,8 @@ int typeTier(String ext) {
   }
 }
 
-/// File types analysed first, in this order, in parallel; every other type follows
-/// once they are all done (see [typeOrder]). PDFs are not among them: they have a
+/// File types analysed first, in this order, in parallel; then [nextPriorityExtensions];
+/// every other type follows once those are done too (see [typeOrder]). PDFs are not among them: they have a
 /// queue and readers of their own that run alongside from the start ([isBackgroundPdf]).
 const priorityExtensions = <String>[
   'docx', 'xlsx', 'pptx', 'csv', 'txt', 'html', 'rar', 'json', 'xml', 'zip',
@@ -167,15 +167,30 @@ const bool kPdfOcr = false;
 /// PDFs are analysed in a queue of their own, from the start and alongside everything
 /// else – never holding up the priority types or the others.
 bool isBackgroundPdf(String ext) => ext == 'pdf';
+/// Analysed right after the 10 [priorityExtensions] are done, before any other type.
+const nextPriorityExtensions = <String>['png'];
+final _nextRank = {for (var i = 0; i < nextPriorityExtensions.length; i++) nextPriorityExtensions[i]: i};
+
+/// One of [nextPriorityExtensions]: analysed after the 10 priority types, before the rest.
+bool isNextPriorityType(String ext) => _nextRank.containsKey(ext);
+
 final _priorityRank = {for (var i = 0; i < priorityExtensions.length; i++) priorityExtensions[i]: i};
 
 /// One of the 10 [priorityExtensions]: analysed before any other type except PDF.
 bool isPriorityType(String ext) => _priorityRank.containsKey(ext);
 
 /// Position of [ext] in the analysis order: [priorityExtensions] first, in their listed
-/// order, then PDF (read alongside from the start), then the rest by [typeTier].
-int typeOrder(String ext) =>
-    _priorityRank[ext] ?? (isBackgroundPdf(ext) ? priorityExtensions.length : priorityExtensions.length + 1 + typeTier(ext));
+/// order, then PDF (read alongside from the start), then [nextPriorityExtensions], then
+/// the rest by [typeTier].
+int typeOrder(String ext) {
+  final n = priorityExtensions.length;
+  final r = _priorityRank[ext];
+  if (r != null) return r;
+  if (isBackgroundPdf(ext)) return n;
+  final x = _nextRank[ext];
+  if (x != null) return n + 1 + x;
+  return n + 1 + nextPriorityExtensions.length + typeTier(ext);
+}
 
 /// [files] grouped by extension, one type after another: types in [typeOrder], and
 /// within the same place the type that is quickest to read in full ([cost] summed) first – so the

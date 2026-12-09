@@ -1289,9 +1289,10 @@ class Indexer {
         };
 
         // ---- two queues: the priority types (then the rest), and PDFs alongside ----
-        // Group 0 is the 10 types of [priorityExtensions]; group 1 is every other type
-        // but PDF. Readers read group 0 together, in priority order and in parallel; no
-        // file of group 1 – images included – is touched until every group 0 file is
+        // Group 0 is the 10 types of [priorityExtensions]; group 1 is
+        // [nextPriorityExtensions] (.png); group 2 is every other type but PDF. Readers
+        // read group 0 together, in priority order and in parallel; no file of a later
+        // group – images included – is touched until every file of the one before is
         // analysed. PDFs are in neither: their own queue and readers run from the start,
         // never waiting for the others and never holding them up.
         final inFlight = <String, int>{}; // files being read now, per type
@@ -1313,7 +1314,11 @@ class Indexer {
           return null;
         }
 
-        int groupOf(String ext) => isBackgroundPdf(ext) ? -1 : (isPriorityType(ext) ? 0 : 1);
+        int groupOf(String ext) => isBackgroundPdf(ext)
+            ? -1
+            : isPriorityType(ext)
+                ? 0
+                : (isNextPriorityType(ext) ? 1 : 2);
 
         /// The group being read: 0 while any priority file is queued or being read.
         /// PDFs don't count – they never hold the others up.
