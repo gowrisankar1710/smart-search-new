@@ -1054,9 +1054,15 @@ class Indexer {
         final ocrPagesOf = <IndexedFile, List<int>>{};
 
         {
+          // Only where a copy saves real time: costly types (PDF, Office, zip) or files of
+          // 64 KB+. A small text file costs as much to fingerprint as to read, and on a
+          // real home folder 63% of all files share a type and size with another – most
+          // of them small .json/.plist/.txt – which held reading back for seconds.
+          bool worthComparing(IndexedFile f) =>
+              f.ext != 'rar' && (extractionCostFactor(f.ext) >= 2 || f.size >= 64 * 1024);
           final sameSize = <String, List<IndexedFile>>{};
           for (final f in textQ) {
-            (sameSize['${f.ext}|${f.size}'] ??= []).add(f);
+            if (worthComparing(f)) (sameSize['${f.ext}|${f.size}'] ??= []).add(f);
           }
           final readBefore = <String, List<IndexedFile>>{};
           for (final f in store.files.values) {

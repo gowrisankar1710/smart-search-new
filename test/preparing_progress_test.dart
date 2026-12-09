@@ -9,9 +9,14 @@ import 'package:smart_file_search/services/locations.dart';
 void main() {
   test('no silent gap between the scan and the first file read', () async {
     final dir = await Directory.systemTemp.createTemp('gap');
-    for (var i = 0; i < 8000; i++) {
+    // Small files share sizes all the time but are never compared (cheaper to read);
+    // files of 64 KB+ that share a type and size are.
+    for (var i = 0; i < 6000; i++) {
       final ext = ['txt', 'csv', 'json', 'md', 'xml'][i % 5];
       await File('${dir.path}/f$i.$ext').writeAsString('line ${i % 40} ' * (50 + i % 7));
+    }
+    for (var i = 0; i < 1500; i++) {
+      await File('${dir.path}/big$i.txt').writeAsString('${(i % 10)}' * 70000);
     }
     final sw = Stopwatch()..start();
     var last = 0, lastPhase = '', maxGap = 0, gapAt = '';
@@ -35,7 +40,7 @@ void main() {
     // Same-size files are compared for copies before reading starts; the screen hears
     // about it ("Preparing results…") instead of standing still for seconds.
     expect(sawPreparing, isTrue);
-    expect(prepTotal, 8000, reason: 'every file shares its size with others');
+    expect(prepTotal, 1500, reason: 'only the 70 KB files are compared');
     expect(maxGap, lessThan(1000), reason: 'longest silence at $gapAt');
     expect(end.preparing, isFalse);
     await dir.delete(recursive: true);

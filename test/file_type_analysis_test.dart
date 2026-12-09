@@ -194,12 +194,18 @@ void main() {
   test('identical copies are read once, failures retried once, locked PDFs skipped', () async {
     final dir = await Directory.systemTemp.createTemp('perf');
     addTearDown(() => dir.delete(recursive: true));
+    // Copies are looked for among files of 64 KB+ (and costly types): these are 70 KB.
+    final filler = ' minutes' * 9000;
     for (final sub in ['a', 'b', 'c']) {
       Directory('${dir.path}/$sub').createSync();
-      File('${dir.path}/$sub/minutes.txt').writeAsStringSync('alpha quarterly minutes');
+      File('${dir.path}/$sub/minutes.txt').writeAsStringSync('alpha quarterly$filler');
     }
     // Same type and size, different text: not a copy.
-    File('${dir.path}/other.txt').writeAsStringSync('gamma quarterly minutes');
+    File('${dir.path}/other.txt').writeAsStringSync('gamma quarterly$filler');
+    // Small identical text files are cheaper to read than to compare: each is read.
+    for (final sub in ['a', 'b']) {
+      File('${dir.path}/$sub/note.txt').writeAsStringSync('delta short note');
+    }
     // Not a real Word file: fails, is tried once more, then counts as failed.
     File('${dir.path}/broken.docx').writeAsBytesSync(List.generate(400, (i) => (i * 37) % 251));
     // Password-protected PDF: skipped, not retried.
@@ -218,7 +224,8 @@ void main() {
       maxWorkers: 3,
     );
 
-    expect(engine.read.where((e) => e == 'txt').length, 4, reason: 'two read + two copies filled in');
+    expect(engine.read.where((e) => e == 'txt').length, 6,
+        reason: 'two read + two copies filled in, and both small notes read');
     expect(last!.duplicates, 2);
     expect(last!.retried, 1);
     expect(last!.failed, 1);
@@ -226,11 +233,12 @@ void main() {
     // Every copy is searchable by its text.
     expect(engine.find('alpha').hits.length, 3);
     expect(engine.find('gamma').hits.length, 1);
+    expect(engine.find('delta').hits.length, 2);
     // Each type read in this run ends with its measured analysis time.
     final txt = last!.types.firstWhere((t) => t.ext == 'txt');
     expect(txt.ready, isTrue);
     expect(txt.estimateFinal, isTrue);
-    expect(txt.files, 4);
+    expect(txt.files, 6);
   });
 
   test('PDFs are read alongside from the start and never hold the other types up', () async {
