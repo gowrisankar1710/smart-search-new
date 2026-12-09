@@ -868,6 +868,7 @@ class AppController extends ChangeNotifier {
   void completeOnboarding() {
     store.initialDone = true;
     unawaited(store.save());
+    unawaited(_countTypes()); // Search's file-type list right away, not a second later
     notifyListeners();
     startBackground();
   }

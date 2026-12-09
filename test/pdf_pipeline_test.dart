@@ -64,10 +64,12 @@ void main() {
 
     final ocr = _PageOcr();
     final engine = SearchEngine();
-    await Indexer(IndexStore(), engine, ocr).run(
+    final store = IndexStore();
+    late IndexProgress last;
+    await Indexer(store, engine, ocr).run(
       roots: [ScanRoot(dir.path, 'Test')],
       skipPaths: const [],
-      onProgress: (_) {},
+      onProgress: (p) => last = p,
       videos: false,
       maxWorkers: 2,
     );
@@ -81,5 +83,25 @@ void main() {
     List<String> names(String q) => engine.find(q).hits.map((h) => h.file.name).toList();
     expect(names('revenue'), ['mixed.pdf']);
     expect(names('signature'), containsAll(['mixed.pdf', 'scan.pdf']));
+
+    // The PDF card's figures: one PDF of each kind, one scanned page OCR'd in the mixed one.
+    expect(last.pdf.textBased, 1);
+    expect(last.pdf.mixed, 1);
+    expect(last.pdf.scanned, 1);
+    expect(last.pdf.ocrPages, 1);
+    expect(last.pdf.failed, 0);
+    expect(last.pdf.cached, 0);
+    expect(last.pdf.bytesRead, greaterThan(0));
+
+    // A second run reads nothing again: all three PDFs are reused from the first.
+    await Indexer(store, engine, ocr).run(
+      roots: [ScanRoot(dir.path, 'Test')],
+      skipPaths: const [],
+      onProgress: (p) => last = p,
+      videos: false,
+      maxWorkers: 2,
+    );
+    expect(last.pdf.cached, 3);
+    expect(last.pdf.read, 0);
   });
 }

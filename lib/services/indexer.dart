@@ -149,6 +149,53 @@ class QueueProgress {
   bool get done => files > 0 && analysed >= files;
 }
 
+/// What the PDF queue found and did, PDF by PDF.
+class PdfProgress {
+  const PdfProgress({
+    this.cached = 0,
+    this.textBased = 0,
+    this.mixed = 0,
+    this.scanned = 0,
+    this.ocrPages = 0,
+    this.large = 0,
+    this.locked = 0,
+    this.failed = 0,
+    this.bytesRead = 0,
+    this.bytesTotal = 0,
+    this.mbPerSecond = 0,
+  });
+
+  /// Unchanged since an earlier run: their saved text is used, nothing is read again.
+  final int cached;
+
+  /// Read this run, by kind: every page has text / some pages are scans / all are.
+  final int textBased;
+  final int mixed;
+  final int scanned;
+
+  /// Scanned pages of mixed PDFs sent to OCR (whole scanned PDFs not counted).
+  final int ocrPages;
+
+  /// PDFs this run over [kLargePdfBytes].
+  final int large;
+
+  /// Password-protected (name only) and unreadable PDFs.
+  final int locked;
+  final int failed;
+
+  /// Size of the PDFs read so far, and how fast the PDF queue reads.
+  final int bytesRead;
+  final double mbPerSecond;
+
+  /// Original size of every PDF this run reads (files are never changed or copied).
+  final int bytesTotal;
+
+  int get read => textBased + mixed + scanned;
+}
+
+/// A PDF this size or more counts as large.
+const kLargePdfBytes = 10 * 1024 * 1024;
+
 class IndexProgress {
   const IndexProgress({
     required this.phase,
@@ -181,8 +228,21 @@ class IndexProgress {
     this.skipped = 0,
     this.duplicates = 0,
     this.retried = 0,
+    this.pdf = const PdfProgress(),
+    this.preparing = false,
+    this.prepDone = 0,
+    this.prepTotal = 0,
   });
+
+  /// Between the scan and the first file read: the reading order is being set up and
+  /// files that share a size are compared ([prepDone] of [prepTotal]) to find copies.
+  final bool preparing;
+  final int prepDone;
+  final int prepTotal;
   final IndexPhase phase;
+
+  /// The PDF queue in detail.
+  final PdfProgress pdf;
 
   /// The priority, PDF and other queues, each with its own progress.
   final List<QueueProgress> queues;
@@ -611,6 +671,9 @@ class Indexer {
 
     // ---- live performance figures
     var inProgress = 0, failedCount = 0, skippedCount = 0, duplicateCount = 0, retriedCount = 0;
+    var pdfCached = 0, pdfText = 0, pdfMixed = 0, pdfScanned = 0, pdfOcrPages = 0, pdfLarge = 0;
+    var pdfLocked = 0, pdfFailed = 0, pdfBytes = 0, pdfBytesTotal = 0;
+    var preparing = false, prepDone = 0, prepTotal = 0;
     var memoryPauses = 0;
     final typeStats = <String, _TypeStats>{};
     _TypeStats statsOf(String ext) => typeStats[ext] ??= _TypeStats();
@@ -826,6 +889,28 @@ class Indexer {
         skipped: skippedCount,
         duplicates: duplicateCount,
         retried: retriedCount,
+        preparing: preparing,
+        prepDone: prepDone,
+        prepTotal: prepTotal,
+        pdf: () {
+          final st = typeStats['pdf'];
+          final ms = st == null || st.startMs < 0
+              ? 0
+              : (st.endMs > st.startMs && st.ocrLeft == 0 ? st.endMs : analysisClock.elapsedMilliseconds) - st.startMs;
+          return PdfProgress(
+            cached: pdfCached,
+            textBased: pdfText,
+            mixed: pdfMixed,
+            scanned: pdfScanned,
+            ocrPages: pdfOcrPages,
+            large: pdfLarge,
+            locked: pdfLocked,
+            failed: pdfFailed,
+            bytesRead: pdfBytes,
+            bytesTotal: pdfBytesTotal,
+            mbPerSecond: ms > 300 ? pdfBytes / 1048576 / (ms / 1000) : 0,
+          );
+        }(),
       ));
     }
 
@@ -910,6 +995,10 @@ class Indexer {
       // ------------------------------------------------------------ 2. content
       if (!timeUp() && analyze) {
         phase = IndexPhase.analysing;
+        // Until the first file is read the screen says so ("Preparing results…") rather
+        // than standing still: comparing thousands of same-size files takes seconds.
+        preparing = true;
+        emit(force: true);
         final nowMs = DateTime.now().millisecondsSinceEpoch;
         const recentMs = 180 * 24 * 3600 * 1000;
         double units(IndexedFile f) =>
@@ -975,17 +1064,38 @@ class Indexer {
             final k = '${f.ext}|${f.size}';
             if (sameSize.containsKey(k)) (readBefore[k] ??= []).add(f);
           }
+          // Fingerprint every file that shares a type and size with another, many at a
+          // time: one after another, 20,000 small files took about 3 s.
+          final toPrint = <IndexedFile>[
+            for (final e in sameSize.entries)
+              if (e.value.length + (readBefore[e.key]?.length ?? 0) >= 2) ...[
+                ...?readBefore[e.key],
+                ...e.value,
+              ],
+          ];
+          prepTotal = toPrint.length;
+          final prints = <IndexedFile, String?>{};
+          const together = 64;
+          for (var i = 0; i < toPrint.length && !_cancelled; i += together) {
+            final part = toPrint.sublist(i, min(i + together, toPrint.length));
+            final fps = await Future.wait([for (final f in part) _fingerprint(f.path, f.size)]);
+            for (var j = 0; j < part.length; j++) {
+              prints[part[j]] = fps[j];
+            }
+            prepDone = i + part.length;
+            emit();
+          }
           final copies = <IndexedFile>{};
           for (final e in sameSize.entries) {
             final before = readBefore[e.key] ?? const <IndexedFile>[];
             if (e.value.length + before.length < 2) continue;
             final first = <String, IndexedFile>{};
             for (final f in before) {
-              final fp = await _fingerprint(f.path, f.size);
+              final fp = prints[f];
               if (fp != null) first.putIfAbsent(fp, () => f);
             }
             for (final f in e.value) {
-              final fp = await _fingerprint(f.path, f.size);
+              final fp = prints[f];
               if (fp == null) continue;
               final src = first[fp];
               if (src == null) {
@@ -1008,6 +1118,12 @@ class Indexer {
         final (textByType, textTypes) = groupByType(textQ, (f) => f.ext, units);
         // PDFs get a queue of their own, read by their own readers from the start.
         final pdfQ = [for (final f in textByType) if (isBackgroundPdf(f.ext)) f];
+        // Unchanged PDFs read in an earlier run keep their text: nothing to do for them.
+        pdfCached = store.files.values
+            .where((f) => isBackgroundPdf(f.ext) && f.status == IndexStatus.indexed)
+            .length;
+        pdfLarge = pdfQ.where((f) => f.size >= kLargePdfBytes).length;
+        pdfBytesTotal = pdfQ.fold(0, (n, f) => n + f.size);
         textQ
           ..clear()
           ..addAll(textByType.where((f) => !isBackgroundPdf(f.ext)));
@@ -1266,6 +1382,7 @@ class Indexer {
                   // still searchable.
                   f.status = IndexStatus.nameOnly;
                   skippedCount++;
+                  if (isBackgroundPdf(f.ext)) pdfLocked++;
                   statsOf(f.ext).unitsLeft -= units(f);
                   doneWith(f);
                   settleCopies(f, null);
@@ -1295,6 +1412,7 @@ class Indexer {
                 if (r.error != null && !(pdfOcr && f.ext == 'pdf')) {
                   f.status = IndexStatus.failed;
                   failedCount++;
+                  if (isBackgroundPdf(f.ext)) pdfFailed++;
                 } else if (r.error != null) {
                   f.content =
                       ''; // unreadable PDF text layer – OCR below may still read it
@@ -1313,6 +1431,17 @@ class Indexer {
                 final blankPages = r.ocrPages;
                 final someBlank =
                     !scanned && blankPages != null && blankPages.isNotEmpty && f.status == IndexStatus.indexed;
+                if (isBackgroundPdf(f.ext) && f.status != IndexStatus.failed) {
+                  pdfBytes += f.size;
+                  if (scanned) {
+                    pdfScanned++;
+                  } else if (someBlank) {
+                    pdfMixed++;
+                    pdfOcrPages += blankPages.length;
+                  } else {
+                    pdfText++;
+                  }
+                }
                 if (pdfOcr && f.ext == 'pdf' && (scanned || someBlank) && ocrSized(f)) {
                   if (scanned) {
                     f.source = ContentSource.ocr;
@@ -1373,6 +1502,7 @@ class Indexer {
           } else {
             f.status = IndexStatus.failed;
             failedCount++;
+            if (isBackgroundPdf(f.ext)) pdfFailed++;
           }
         }
 
@@ -1466,6 +1596,8 @@ class Indexer {
           _workers.addAll(spawned);
           if (timeUp()) _stopAll();
         }
+        preparing = false; // readers are ready: reading starts now
+        emit(force: true);
         // Videos: background runs only – one can take minutes. Runs that leave them out
         // don't count them as left to read; they stay queued for the next run.
         final videoQ = readVideos
@@ -1646,6 +1778,7 @@ class Indexer {
     }
 
     phase = IndexPhase.done;
+    preparing = false;
     if (analyze) store.lastRun = DateTime.now();
     final left = store.files.values
         .where((f) => f.isPending && !leftForBackground(f))

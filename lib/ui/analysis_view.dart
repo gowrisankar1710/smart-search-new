@@ -142,11 +142,15 @@ class _RunningBody extends StatelessWidget {
       IndexPhase.done => 2,
       _ => 0,
     };
-    final headline = switch (step) {
-      0 => 'Finding files by type',
-      1 => 'Analysing type by type',
-      _ => 'Wrapping up',
-    };
+    // Scan done, first file not read yet: say what is happening instead of standing still.
+    final preparing = p?.preparing ?? false;
+    final headline = preparing
+        ? 'Preparing results…'
+        : switch (step) {
+            0 => 'Finding files by type',
+            1 => 'Analysing type by type',
+            _ => 'Wrapping up',
+          };
 
     final note = Row(mainAxisAlignment: MainAxisAlignment.center, children: [
       Icon(Icons.info_outline_rounded, size: 14, color: cs.onSurfaceVariant),
@@ -206,7 +210,12 @@ class _RunningBody extends StatelessWidget {
         const SizedBox(height: 22),
         _PerfGrid(progress: p, analysed: analysed, reading: reading),
         const SizedBox(height: 16),
-        _CurrentType(types: types, scanning: !reading, scanned: p?.scanned ?? 0),
+        _CurrentType(
+          types: types,
+          scanning: !reading,
+          scanned: p?.scanned ?? 0,
+          preparing: preparing ? (p!.prepDone, p.prepTotal) : null,
+        ),
       ],
     );
   }
@@ -471,14 +480,14 @@ class _TypeRow extends StatelessWidget {
     // The whole type's analysis time: measured once ready, estimated before that.
     final est = t.estimate;
     // The time sits apart from the file count, right-aligned and never cut short:
-    // "9 min left" while read, "est. 1 min" while waiting, "took 52.3 s" once ready.
+    // "9 min left" while read, "1 min" while waiting, "took 52.3 s" once ready.
     final tl = t.timeLeft;
     final String? time = switch (state) {
       _TypeState.ready => est != null && t.estimateFinal ? 'took ${formatSeconds(est)}' : null,
       _TypeState.reading => tl != null
           ? '${formatDuration(tl)} left'
-          : (est != null ? 'est. ${formatDuration(est)}' : null),
-      _TypeState.waiting => est != null ? 'est. ${formatDuration(est)}' : null,
+          : (est != null ? formatDuration(est) : null),
+      _TypeState.waiting => est != null ? formatDuration(est) : null,
       _ => null,
     };
     final (String detail, Color detailColor) = switch (state) {
@@ -570,27 +579,38 @@ class _TypeRow extends StatelessWidget {
 
 /// Under the counters: which type is being read now (not every file name flashing by).
 class _CurrentType extends StatelessWidget {
-  const _CurrentType({required this.types, required this.scanning, required this.scanned});
+  const _CurrentType({required this.types, required this.scanning, required this.scanned, this.preparing});
   final List<TypeProgress> types;
   final bool scanning;
   final int scanned;
+
+  /// Files compared for copies so far, of how many – while results are being prepared.
+  final (int, int)? preparing;
 
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
     final reading = [for (final t in types) if (_stateOf(t) == _TypeState.reading) t];
+    final prep = preparing;
     final text = scanning
         ? '${formatCount(scanned)} files looked at so far'
-        : reading.isEmpty
-            ? 'Preparing…'
-            : 'Analysing ${reading.map((t) => typeLabel(t.ext)).join(' and ')}';
+        : prep != null
+            ? (prep.$2 > 0
+                ? 'Preparing results… checking for copies · ${formatCount(prep.$1)} of ${formatCount(prep.$2)}'
+                : 'Preparing results…')
+            : reading.isEmpty
+                ? 'Preparing results…'
+                : 'Analysing ${reading.map((t) => typeLabel(t.ext)).join(' and ')}';
     return Container(
       height: 36,
       padding: const EdgeInsets.symmetric(horizontal: 12),
       decoration: BoxDecoration(color: cs.surfaceContainerLow, borderRadius: BorderRadius.circular(10)),
       child: Row(children: [
-        Icon(scanning ? Icons.search_rounded : Icons.auto_awesome_outlined, size: 15, color: cs.onSurfaceVariant),
+        if (!scanning && (prep != null || reading.isEmpty))
+          SizedBox(width: 13, height: 13, child: CircularProgressIndicator(strokeWidth: 1.6, color: cs.primary))
+        else
+          Icon(scanning ? Icons.search_rounded : Icons.auto_awesome_outlined, size: 15, color: cs.onSurfaceVariant),
         const SizedBox(width: 8),
         Expanded(
           child: Text(text,
@@ -824,90 +844,11 @@ class _PerfGrid extends StatelessWidget {
             ]),
           ),
         );
-    final queues = [...?p?.queues.where((q) => q.files > 0)];
-    return Column(children: [
-      Row(children: [
-        cell(Icons.folder_copy_outlined, formatCount(p?.found ?? 0), 'Total files'),
-        const SizedBox(width: 8),
-        cell(Icons.speed_rounded, reading && speed > 0 ? speed.toStringAsFixed(speed < 10 ? 1 : 0) : '–', 'Files / s'),
-      ]),
-      if (reading)
-        for (final q in queues) ...[
-          const SizedBox(height: 8),
-          _QueueCard(queue: q),
-        ],
+    return Row(children: [
+      cell(Icons.folder_copy_outlined, formatCount(p?.found ?? 0), 'Total files'),
+      const SizedBox(width: 8),
+      cell(Icons.speed_rounded, reading && speed > 0 ? speed.toStringAsFixed(speed < 10 ? 1 : 0) : '–', 'Files / s'),
     ]);
-  }
-}
-
-/// One queue: name, progress bar, files done of all, %, speed and time left.
-class _QueueCard extends StatelessWidget {
-  const _QueueCard({required this.queue});
-  final QueueProgress queue;
-
-  @override
-  Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    final tt = Theme.of(context).textTheme;
-    final q = queue;
-    final color = q.done ? _green : _brand;
-    final pct = (q.fraction * 100).floor();
-    final tail = q.done
-        ? (q.took == null ? 'done' : 'done in ${formatSeconds(q.took!)}')
-        : (q.timeLeft == null ? '' : '${formatDuration(q.timeLeft!)} left');
-    return Container(
-      padding: const EdgeInsets.fromLTRB(12, 9, 12, 9),
-      decoration: BoxDecoration(
-        color: q.done ? _green.withValues(alpha: 0.06) : cs.surface,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: q.done ? _green.withValues(alpha: 0.35) : cs.outlineVariant),
-      ),
-      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Row(children: [
-          if (q.done) ...[
-            const Icon(Icons.check_circle_rounded, size: 15, color: _green),
-            const SizedBox(width: 6),
-          ],
-          Expanded(
-            child: Text(q.queue.label,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: tt.labelLarge?.copyWith(fontWeight: FontWeight.w700)),
-          ),
-          Text('$pct%',
-              style: tt.labelMedium?.copyWith(
-                fontWeight: FontWeight.w800,
-                color: color,
-                fontFeatures: const [FontFeature.tabularFigures()],
-              )),
-        ]),
-        const SizedBox(height: 5),
-        _Bar(value: q.fraction, color: color),
-        const SizedBox(height: 5),
-        Row(children: [
-          Expanded(
-            child: Text('${formatCount(q.analysed)} / ${formatCount(q.files)} files',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: tt.labelSmall?.copyWith(
-                  color: cs.onSurfaceVariant,
-                  fontFeatures: const [FontFeature.tabularFigures()],
-                )),
-          ),
-          if (tail.isNotEmpty) ...[
-            const SizedBox(width: 8),
-            Text(tail,
-                maxLines: 1,
-                softWrap: false,
-                style: tt.labelSmall?.copyWith(
-                  color: q.done ? _green : cs.onSurface,
-                  fontWeight: FontWeight.w700,
-                  fontFeatures: const [FontFeature.tabularFigures()],
-                )),
-          ],
-        ]),
-      ]),
-    );
   }
 }
 

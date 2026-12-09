@@ -246,14 +246,35 @@ class _HomeScreenState extends State<HomeScreen> {
   // The type lists are built again only when the types change – not on every keystroke
   // or result update: the same widget object lets Flutter skip them.
   List<TypeCount>? _typesShown;
+  Map<String, String> _etasShown = const {};
   late Widget _panelTypes, _typeChips;
   void _syncTypeWidgets() {
     final types = c.fileTypes();
-    if (identical(types, _typesShown)) return;
+    final etas = _typeEstimates();
+    if (identical(types, _typesShown) && _sameEtas(etas, _etasShown)) return;
     _typesShown = types;
-    _panelTypes = _PanelTypes(types: types);
+    _etasShown = etas;
+    _panelTypes = _PanelTypes(types: types, etas: etas);
     _typeChips = _TypeChipRow(types: types);
   }
+
+  /// Each file type still being read, with its time: "3 min left" once its files are
+  /// being read, "3 min" while it waits its turn. Rounded, so it changes calmly.
+  Map<String, String> _typeEstimates() {
+    final p = c.backgroundProgress;
+    if (p == null) return const {};
+    return {
+      for (final t in p.types)
+        if (!t.ready && t.total > 0)
+          if (t.timeLeft != null && t.analysed > 0)
+            t.ext: '${formatDuration(t.timeLeft!)} left'
+          else if (t.estimate != null)
+            t.ext: formatDuration(t.estimate!),
+    };
+  }
+
+  static bool _sameEtas(Map<String, String> a, Map<String, String> b) =>
+      a.length == b.length && a.entries.every((e) => b[e.key] == e.value);
 
   SearchHit? get _selectedHit {
     for (final h in _result.hits) {
@@ -335,6 +356,9 @@ class _HomeScreenState extends State<HomeScreen> {
                   ? SingleChildScrollView(
                       child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
                         _RecentSearches(recent: c.recent, onUse: _useRecent),
+                        // Never an empty page: while the file types are being counted
+                        // (just after the scan) say so; with no recent searches, what to do.
+                        _StartHint(recent: c.recent, preparing: c.fileTypes().isEmpty),
                       ]),
                     )
                   : _result.hits.isEmpty
@@ -789,25 +813,54 @@ class _TimingStripState extends State<_TimingStrip> {
 
 // ------------------------------------------------------------------ file types found
 
-/// ✓ for a file type that is fully analysed, an empty dimmed circle while it is analysed.
+/// ✓ for a file type that is fully analysed; while it is analysed, how far it has got:
+/// a small ring and "42%". No percentage on ✓ types.
 class _TypeMark extends StatelessWidget {
-  const _TypeMark({required this.ready});
-  final bool ready;
+  const _TypeMark({required this.type});
+  final TypeCount type;
+
+  /// Share of this type's files analysed, 0–99 until every file is (100 is the ✓).
+  static int percentOf(TypeCount t) =>
+      t.total == 0 ? 0 : ((t.total - t.left) * 100 ~/ t.total).clamp(0, 99);
 
   @override
-  Widget build(BuildContext context) => ready
-      ? const Icon(Icons.check_circle_rounded, size: 16, color: Brand.teal)
-      : Icon(Icons.radio_button_unchecked_rounded,
-          size: 16, color: Theme.of(context).colorScheme.onSurfaceVariant.withValues(alpha: 0.45));
+  Widget build(BuildContext context) {
+    final t = type;
+    if (t.ready) return const Icon(Icons.check_circle_rounded, size: 16, color: Brand.teal);
+    final cs = Theme.of(context).colorScheme;
+    final pct = percentOf(t);
+    return Row(mainAxisSize: MainAxisSize.min, children: [
+      Text('$pct%',
+          style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                color: cs.primary,
+                fontWeight: FontWeight.w800,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              )),
+      const SizedBox(width: 5),
+      SizedBox(
+        width: 14,
+        height: 14,
+        child: CircularProgressIndicator(
+          value: pct / 100,
+          strokeWidth: 2,
+          color: cs.primary,
+          backgroundColor: cs.outlineVariant,
+        ),
+      ),
+    ]);
+  }
 }
 
 /// One file type found on this computer, as a plain row: icon, ".pdf", file count, and
-/// ✓ when fully analysed. Types still being analysed are dimmed with an empty circle.
+/// ✓ when fully analysed. Types still being analysed are dimmed and show their %.
 /// Nothing to click: the search covers every type marked ✓ by itself.
 class _TypeRow extends StatelessWidget {
-  const _TypeRow({required this.type, required this.count, this.compact = false});
+  const _TypeRow({required this.type, required this.count, this.compact = false, this.eta});
   final TypeCount type;
   final int count;
+
+  /// Its time while still being read: "3 min left", or "3 min" while waiting. Full rows only.
+  final String? eta;
 
   /// A chip in a scrolling row (narrow windows) rather than a full-width line.
   final bool compact;
@@ -817,24 +870,37 @@ class _TypeRow extends StatelessWidget {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
     final t = type;
+    // Types still being analysed are dimmed – all but their percentage, kept easy to read.
+    Widget dim(Widget w) => t.ready ? w : Opacity(opacity: 0.45, child: w);
     final row = Row(mainAxisSize: compact ? MainAxisSize.min : MainAxisSize.max, children: [
-      Icon(t.kind.icon, size: compact ? 16 : 18, color: t.kind.color),
+      dim(Icon(t.kind.icon, size: compact ? 16 : 18, color: t.kind.color)),
       SizedBox(width: compact ? 6 : 10),
       if (compact)
-        Text(typeLabel(t.ext), style: tt.labelLarge?.copyWith(fontWeight: FontWeight.w700))
+        dim(Text(typeLabel(t.ext), style: tt.labelLarge?.copyWith(fontWeight: FontWeight.w700)))
       else
         Expanded(
-          child: Text(typeLabel(t.ext),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: tt.bodyMedium?.copyWith(fontWeight: FontWeight.w500)),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
+            dim(Text(typeLabel(t.ext),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: tt.bodyMedium?.copyWith(fontWeight: FontWeight.w500))),
+            if (!t.ready && eta != null)
+              Text(eta!,
+                  maxLines: 1,
+                  softWrap: false,
+                  style: tt.labelSmall?.copyWith(
+                    color: cs.primary,
+                    fontWeight: FontWeight.w600,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  )),
+          ]),
         ),
       const SizedBox(width: 6),
       if (count > 0)
-        Text(formatCount(count),
-            style: tt.labelSmall?.copyWith(color: cs.onSurfaceVariant, fontWeight: FontWeight.w600)),
+        dim(Text(formatCount(count),
+            style: tt.labelSmall?.copyWith(color: cs.onSurfaceVariant, fontWeight: FontWeight.w600))),
       const SizedBox(width: 6),
-      _TypeMark(ready: t.ready),
+      _TypeMark(type: t),
     ]);
     final body = compact
         ? Container(
@@ -847,23 +913,29 @@ class _TypeRow extends StatelessWidget {
             child: row,
           )
         : Padding(padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8), child: row);
-    return t.ready ? body : Opacity(opacity: 0.45, child: body);
+    return body;
   }
 }
 
 /// Right-hand panel (where the tips were): every file type found on this computer, ✓ when
 /// fully analysed and searchable, dimmed while still being analysed. A plain list.
 class _PanelTypes extends StatelessWidget {
-  const _PanelTypes({required this.types});
+  const _PanelTypes({required this.types, this.etas = const {}});
   final List<TypeCount> types;
+
+  /// Time per file type still being read (see [_HomeScreenState._typeEstimates]).
+  final Map<String, String> etas;
 
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
     if (types.isEmpty) {
-      return Text('Finding files in every folder and drive…',
-          style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant));
+      return Row(children: [
+        SizedBox(width: 13, height: 13, child: CircularProgressIndicator(strokeWidth: 1.6, color: cs.primary)),
+        const SizedBox(width: 8),
+        Expanded(child: Text('Preparing results…', style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant))),
+      ]);
     }
     final ready = types.where((t) => t.ready).length;
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
@@ -872,7 +944,7 @@ class _PanelTypes extends StatelessWidget {
         child: Text('$ready of ${types.length} fully analysed',
             style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant)),
       ),
-      for (final t in types) _TypeRow(type: t, count: t.total),
+      for (final t in types) _TypeRow(type: t, count: t.total, eta: etas[t.ext]),
     ]);
   }
 }
@@ -995,6 +1067,46 @@ class _NoResults extends StatelessWidget {
 
 /// The last searches, newest first: tap one to search it again, × to forget it.
 /// Hidden until there is one.
+/// The empty Search page: "Preparing results…" until the file types are counted, then
+/// a short hint when there are no recent searches to show.
+class _StartHint extends StatelessWidget {
+  const _StartHint({required this.recent, required this.preparing});
+  final RecentSearches recent;
+  final bool preparing;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+    return ListenableBuilder(
+      listenable: recent,
+      builder: (context, _) {
+        if (!preparing && recent.items.isNotEmpty) return const SizedBox.shrink();
+        return Padding(
+          padding: const EdgeInsets.fromLTRB(24, 56, 24, 0),
+          child: Column(children: [
+            if (preparing)
+              SizedBox(width: 26, height: 26, child: CircularProgressIndicator(strokeWidth: 2.4, color: cs.primary))
+            else
+              Icon(Icons.manage_search_rounded, size: 40, color: cs.primary.withValues(alpha: 0.7)),
+            const SizedBox(height: 14),
+            Text(preparing ? 'Preparing results…' : 'Search your files',
+                style: tt.titleMedium?.copyWith(fontWeight: FontWeight.w700)),
+            const SizedBox(height: 4),
+            Text(
+              preparing
+                  ? 'Getting the analysed file types ready to search'
+                  : 'Type a keyword and press Enter, then Enter again to search',
+              textAlign: TextAlign.center,
+              style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+            ),
+          ]),
+        );
+      },
+    );
+  }
+}
+
 class _RecentSearches extends StatelessWidget {
   const _RecentSearches({required this.recent, required this.onUse});
   final RecentSearches recent;
@@ -1048,11 +1160,9 @@ class _RecentSearches extends StatelessWidget {
   }
 }
 
-/// "Reading · 1,240 left", then "Reading · 1,240 files · about 4 min left" once the time
-/// can be estimated.
+/// "Reading · 1,240 files": only how many are still being read. The time per file type
+/// is in the file-type list instead.
 String _readingLine(AppController c, int pending) {
   final p = c.backgroundProgress;
-  final n = formatCount(p?.remaining ?? pending);
-  final left = p?.video != null ? null : p?.timeLeft;
-  return left == null ? 'Reading · $n left' : 'Reading · $n files · ${formatTimeLeft(left)}';
+  return 'Reading · ${formatCount(p?.remaining ?? pending)} files';
 }
