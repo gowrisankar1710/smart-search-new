@@ -710,7 +710,8 @@ class AppController extends ChangeNotifier {
   int _typesRevision = -1;
 
   /// Every file type found on this computer (only those that exist): fully analysed ones
-  /// first, each group in A–Z order (".pdf" before ".txt"; no extension last).
+  /// first, then those being analysed, then those not started yet; each group in A–Z
+  /// order (".pdf" before ".txt"; no extension last).
   /// Files known by name only (archives, music…) count too: nothing in them to analyse.
   /// The last count – never counted here, so building the screen stays cheap while
   /// typing. A new list (not the same object) only when something in it changed.
@@ -760,9 +761,12 @@ class AppController extends ChangeNotifier {
         if (t.left == 0) _everReady.add(t.ext);
         t.ready = _everReady.contains(t.ext);
       }
+      // ✓ done, then in progress (some files read), then not started yet.
+      int stage(TypeCount t) => t.ready ? 0 : (t.left < t.total ? 1 : 2);
       final out = by.values.toList()
         ..sort((a, b) {
-          if (a.ready != b.ready) return a.ready ? -1 : 1;
+          final s = stage(a) - stage(b);
+          if (s != 0) return s;
           if (a.ext.isEmpty != b.ext.isEmpty) return a.ext.isEmpty ? 1 : -1;
           return a.ext.compareTo(b.ext);
         });
