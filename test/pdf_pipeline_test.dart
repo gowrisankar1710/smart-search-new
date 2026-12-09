@@ -3,6 +3,7 @@ import 'dart:ui' show Rect;
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:smart_file_search/core/indexed_file.dart';
+import 'package:smart_file_search/services/extract_worker.dart';
 import 'package:smart_file_search/services/index_store.dart';
 import 'package:smart_file_search/services/indexer.dart';
 import 'package:smart_file_search/services/locations.dart';
@@ -125,5 +126,17 @@ void main() {
     expect(r.text, contains('Body text'));
     expect(r.text, contains('Warranty handbook'));
     expect(r.text, contains('Meridian Labs'));
+  });
+
+  test('PDFs are read by PDFium (text only, pictures never decoded)', () async {
+    final w = await ExtractWorker.spawn(pdfium: true);
+    addTearDown(w.kill);
+    expect(w.pdfiumReady, isTrue, reason: 'the PDFium library must load');
+    final dir = await Directory.systemTemp.createTemp('pdfium');
+    addTearDown(() => dir.delete(recursive: true));
+    await _pdf('${dir.path}/a.pdf', ['Quarterly revenue report for the board', null]);
+    final r = await w.run(ExtractJob(['${dir.path}/a.pdf'], ['pdf'], 8640000000000000));
+    expect(r.single.error, isNull);
+    expect(r.single.text!.toLowerCase(), contains('quarterly revenue report'));
   });
 }

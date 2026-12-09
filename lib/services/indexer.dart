@@ -529,7 +529,12 @@ class Indexer {
     for (final w in List.of(_workers)) {
       w.kill();
     }
+    _pdfReader?.kill();
+    _pdfReader = null;
   }
+
+  /// The one PDFium reader all PDFs go to (see [ExtractWorker.spawn]).
+  ExtractWorker? _pdfReader;
 
   Future<IndexSummary> run({
     required List<ScanRoot> roots,
@@ -1418,7 +1423,9 @@ class Indexer {
               busy++;
               final List<ExtractResult> results;
               try {
-                results = await w.run(ExtractJob(
+                // PDFs go to the PDFium reader when there is one.
+                final reader = isBackgroundPdf(batch.first.ext) ? (_pdfReader ?? w) : w;
+                results = await reader.run(ExtractJob(
                   [for (final f in batch) f.path],
                   [for (final f in batch) f.ext],
                   deadline?.millisecondsSinceEpoch ?? 8640000000000000,
@@ -1670,7 +1677,25 @@ class Indexer {
         // PDF readers: half (rounded down) – the priority queue keeps the larger share.
         // With one reader it serves the priority queue and helps with PDFs after.
         await nextStep('starting $nWorkers readers');
-        pdfLaneCount = pdfQ.isEmpty ? 0 : (textQ.isEmpty ? nWorkers : nWorkers ~/ 2);
+        // PDFs: one PDFium reader of their own (PDFium isn't thread-safe), fed by two
+        // lanes so it never waits between batches; it reads text in milliseconds where
+        // the pure-Dart reader took seconds. Without PDFium, half the readers as before.
+        if (pdfQ.isNotEmpty) {
+          final reader = await ExtractWorker.spawn(pdfium: true);
+          if (reader.pdfiumReady) {
+            _pdfReader = reader;
+          } else {
+            reader.kill();
+            AnalysisLog.add('PDFium not available: PDFs read with the built-in reader');
+          }
+        }
+        pdfLaneCount = pdfQ.isEmpty
+            ? 0
+            : textQ.isEmpty
+                ? nWorkers
+                : _pdfReader != null
+                    ? min(2, max(1, nWorkers ~/ 2))
+                    : nWorkers ~/ 2;
         if (textQ.isNotEmpty || pdfQ.isNotEmpty) {
           final spawned = await Future.wait(
               List.generate(nWorkers, (_) => ExtractWorker.spawn()));

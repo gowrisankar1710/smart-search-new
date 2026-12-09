@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:isolate';
 
 import '../core/text_tools.dart';
+import 'pdfium_text.dart';
 import 'text_extractor.dart';
 
 class ExtractJob {
@@ -34,14 +35,28 @@ class ExtractWorker {
   Completer<List<ExtractResult>>? _pending;
   bool _dead = false;
 
-  static Future<ExtractWorker> spawn() async {
+  /// A PDFium reader whose PDFium loaded (see [spawn]); false for every other worker.
+  bool pdfiumReady = false;
+
+  /// Jobs wait their turn: a shared worker (the PDF reader) gets them from several lanes.
+  Future<void> _turn = Future.value();
+
+  /// [pdfium]: PDFs are read with PDFium (text only, pictures never decoded), falling
+  /// back to the pure-Dart reader for a PDF it can't open. PDFium isn't thread-safe:
+  /// only one such worker may run.
+  static Future<ExtractWorker> spawn({bool pdfium = false}) async {
     final port = ReceivePort();
     final ready = Completer<SendPort>();
-    final iso = await Isolate.spawn(_workerMain, port.sendPort, errorsAreFatal: false, debugName: 'extractor');
+    final iso = await Isolate.spawn(pdfium ? _pdfiumMain : _workerMain, port.sendPort,
+        errorsAreFatal: false, debugName: pdfium ? 'pdf reader' : 'extractor');
     final w = ExtractWorker._(iso, port);
     port.listen((msg) {
       if (msg is SendPort) {
         ready.complete(msg);
+        return;
+      }
+      if (msg is bool) {
+        w.pdfiumReady = msg; // sent before its port by a PDFium reader
         return;
       }
       final c = w._pending;
@@ -53,11 +68,15 @@ class ExtractWorker {
   }
 
   Future<List<ExtractResult>> run(ExtractJob job) {
-    if (_dead) return Future.value(const []);
-    final c = Completer<List<ExtractResult>>();
-    _pending = c;
-    _send.send(job);
-    return c.future;
+    final done = _turn.then<List<ExtractResult>>((_) {
+      if (_dead) return const <ExtractResult>[];
+      final c = Completer<List<ExtractResult>>();
+      _pending = c;
+      _send.send(job);
+      return c.future;
+    });
+    _turn = done.then((_) {}, onError: (_) {});
+    return done;
   }
 
   void kill() {
@@ -71,8 +90,26 @@ class ExtractWorker {
   }
 }
 
-void _workerMain(SendPort main) {
+void _workerMain(SendPort main) => _serve(main, pdfium: false);
+void _pdfiumMain(SendPort main) => _serve(main, pdfium: true);
+
+/// PDF text: PDFium when [pdfium] (and it opens the file), else the pure-Dart reader.
+/// A password-protected PDF is reported as such either way.
+PdfText _readPdf(String path, bool pdfium) {
+  if (pdfium) {
+    try {
+      final t = PdfiumText.extract(path);
+      if (t != null) return t;
+    } catch (e) {
+      if ('$e'.contains('password')) rethrow;
+    }
+  }
+  return extractPdf(path);
+}
+
+void _serve(SendPort main, {required bool pdfium}) {
   final rp = ReceivePort();
+  if (pdfium) main.send(PdfiumText.available); // before the port: known once spawned
   main.send(rp.sendPort);
   rp.listen((msg) {
     final job = msg as ExtractJob;
@@ -84,7 +121,7 @@ void _workerMain(SendPort main) {
         List<int>? ocrPages;
         final String? raw;
         if (job.exts[i] == 'pdf') {
-          final pdf = extractPdf(job.paths[i]);
+          final pdf = _readPdf(job.paths[i], pdfium);
           raw = pdf.text;
           if (pdf.blankPages.isNotEmpty) ocrPages = pdf.blankPages;
         } else {

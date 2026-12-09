@@ -9,6 +9,7 @@ import 'package:archive/archive_io.dart';
 import 'package:syncfusion_flutter_pdf/pdf.dart';
 
 import '../core/file_types.dart';
+import '../core/text_tools.dart' show kMaxIndexedChars;
 
 // Limits only against runaway files – never cut a normal document short: everything
 // in it must be searchable. (A 300-page cap left long PDFs half unsearchable.)
@@ -86,28 +87,39 @@ PdfText extractPdf(String path) {
     final x = PdfTextExtractor(doc);
     final buf = StringBuffer();
     final blank = <int>[];
-    for (var i = 0; i < count; i++) {
+    // Text past what is indexed (see [normalizeContent]) is never read.
+    for (var i = 0; i < count && buf.length < kMaxIndexedChars * 3; i++) {
       final t = x.extractText(startPageIndex: i, endPageIndex: i);
-      if (t.replaceAll(_space, '').length < kPdfBlankPageChars) blank.add(i);
+      if (visibleChars(t, kPdfBlankPageChars) < kPdfBlankPageChars) blank.add(i);
       if (t.isNotEmpty) buf.writeln(t);
     }
-    // Its metadata too – title, author, subject, keywords – when its pages have text. A
-    // PDF whose pages have none (a scan) stays empty: "No extractable text".
-    if (buf.toString().trim().isNotEmpty) {
-      try {
-        final info = doc.documentInformation;
-        for (final v in [info.title, info.author, info.subject, info.keywords]) {
-          if (v.trim().isNotEmpty) buf.writeln(v.trim());
-        }
-      } catch (_) {}
-    }
-    return PdfText(buf.toString(), blank, count);
+    // Its metadata first – title, author, subject, keywords – when its pages have text.
+    // A PDF whose pages have none (a scan) stays empty: "No extractable text".
+    final pages = buf.toString();
+    if (pages.trim().isEmpty) return PdfText(pages, blank, count);
+    final meta = StringBuffer();
+    try {
+      final info = doc.documentInformation;
+      for (final v in [info.title, info.author, info.subject, info.keywords]) {
+        if (v.trim().isNotEmpty) meta.writeln(v.trim());
+      }
+    } catch (_) {}
+    return PdfText('$meta$pages', blank, count);
   } finally {
     doc.dispose();
   }
 }
 
-final _space = RegExp(r'\s+');
+/// Characters in [s] other than spaces, counted up to [atMost] (enough to tell a page
+/// with text from one without, without copying the page).
+int visibleChars(String s, int atMost) {
+  var n = 0;
+  for (var i = 0; i < s.length && n < atMost; i++) {
+    final c = s.codeUnitAt(i);
+    if (c > 32 && c != 0xA0 && c != 0x3000 && !(c >= 0x2000 && c <= 0x200B)) n++;
+  }
+  return n;
+}
 
 String _pdf(File f) => extractPdf(f.path).text;
 

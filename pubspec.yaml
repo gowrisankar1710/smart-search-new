@@ -19,6 +19,9 @@ dependencies:
   syncfusion_flutter_pdf: ^27.1.48      # pure-Dart PDF text extraction (all platforms)
   google_mlkit_text_recognition: ^0.14.0 # on-device OCR (Android / iOS)
   video_player: ^2.14.1
+  pdfrx: ^2.4.5
+  pdfium_dart: ^0.2.5
+  ffi: ^2.2.0
 
 dev_dependencies:
   flutter_test:
