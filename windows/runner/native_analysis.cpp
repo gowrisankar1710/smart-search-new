@@ -188,8 +188,9 @@ double DoubleArg(const flutter::MethodCall<EncodableValue>& call, const char* ke
 // With |min_side|, smaller pictures are enlarged (up to 2.5x) towards it: Windows OCR
 // misses text only a few pixels tall – screenshots, scaled-down photos, video frames –
 // which it reads reliably once enlarged.
-wgi::SoftwareBitmap Decode(const wss::IRandomAccessStream& stream, uint32_t max_side, uint32_t min_side = 0) {
-  auto decoder = wgi::BitmapDecoder::CreateAsync(stream).get();
+// |decoder| can give several bitmaps (one for OCR, one for the classifier): the file is
+// opened and its header parsed once.
+wgi::SoftwareBitmap Decode(const wgi::BitmapDecoder& decoder, uint32_t max_side, uint32_t min_side = 0) {
   wgi::BitmapTransform transform;
   // Scaling happens before rotation, so it uses the stored (unrotated) size.
   const uint32_t w = decoder.PixelWidth();
@@ -211,6 +212,10 @@ wgi::SoftwareBitmap Decode(const wss::IRandomAccessStream& stream, uint32_t max_
                               transform, wgi::ExifOrientationMode::RespectExifOrientation,
                               wgi::ColorManagementMode::DoNotColorManage)
       .get();
+}
+
+wgi::SoftwareBitmap Decode(const wss::IRandomAccessStream& stream, uint32_t max_side, uint32_t min_side = 0) {
+  return Decode(wgi::BitmapDecoder::CreateAsync(stream).get(), max_side, min_side);
 }
 
 wss::IRandomAccessStream OpenFile(const std::string& path) {
@@ -446,6 +451,16 @@ std::vector<std::string> IndicLines(const wgi::SoftwareBitmap& bitmap, bool engl
 // Pictures smaller than this are enlarged before OCR (see Decode).
 constexpr uint32_t kOcrMinSide = 1800;
 
+// Pictures smaller than this (longest side, pixels) aren't analysed – as on macOS.
+// Measured on 3,000 real PNGs: below 32 px (27 % of them, nearly all icons) OCR read only
+// shape guesses ("X", "Q", "+") and the classifier gave false labels. The name stays
+// searchable.
+constexpr uint32_t kMinPictureSide = 32;
+
+// From this size up the classifier also looks at the centre crop – as macOS takes its
+// close-ups from 256 px: below it they only added false labels while doubling the time.
+constexpr uint32_t kMinCentreCropSide = 256;
+
 // Camera photos are 4000+ px; text stays readable at 2600 and OCR takes about half as long.
 uint32_t OcrMaxSide() {
   try {
@@ -664,14 +679,19 @@ class Classifier {
   }
 
   // Class probabilities: the best of the whole picture squashed to a square and its
-  // centre crop (tested on real photos: neither view wins every time).
-  std::vector<float> Classify(const Pixels& p) {
-    std::lock_guard<std::mutex> lock(mutex_);
+  // centre crop (tested on real photos: neither view wins every time). The centre crop
+  // only when it shows something else: [centre] false (small pictures – see
+  // kMinCentreCropSide) or a (nearly) square picture, whose centre crop is the picture.
+  std::vector<float> Classify(const Pixels& p, bool centre = true) {
     std::vector<float> best;
-    if (!Load() || p.width == 0 || p.height == 0) return best;
+    if (!Available() || p.width == 0 || p.height == 0) return best;
+    auto session = SessionForThread();
+    if (!session) return best;
     const double w = p.width, h = p.height, s = (std::min)(w, h);
-    for (const auto& view : {ToTensor(p, 0, 0, w, h), ToTensor(p, (w - s) / 2, (h - s) / 2, s, s)}) {
-      std::vector<float> probs = Run(view);
+    std::vector<std::vector<float>> views{ToTensor(p, 0, 0, w, h)};
+    if (centre && s / (std::max)(w, h) < 0.95) views.push_back(ToTensor(p, (w - s) / 2, (h - s) / 2, s, s));
+    for (const auto& view : views) {
+      std::vector<float> probs = Run(session, view);
       if (best.empty()) {
         best = probs;
       } else {
@@ -683,27 +703,42 @@ class Classifier {
 
  private:
   bool Load() {
-    if (tried_) return session_ != nullptr;
+    if (tried_) return model_ != nullptr;
     tried_ = true;
     try {
       wchar_t exe[MAX_PATH];
       const DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
       std::wstring dir(exe, n);
       dir = dir.substr(0, dir.find_last_of(L"\\/"));
-      auto model = wai::LearningModel::LoadFromFilePath(dir + L"\\data\\models\\mobilenetv2-7.onnx");
-      session_ = wai::LearningModelSession(model, wai::LearningModelDevice(wai::LearningModelDeviceKind::Cpu));
-      input_ = model.InputFeatures().GetAt(0).Name();
-      output_ = model.OutputFeatures().GetAt(0).Name();
+      model_ = wai::LearningModel::LoadFromFilePath(dir + L"\\data\\models\\mobilenetv2-7.onnx");
+      input_ = model_.InputFeatures().GetAt(0).Name();
+      output_ = model_.OutputFeatures().GetAt(0).Name();
     } catch (...) {
-      session_ = nullptr;
+      model_ = nullptr;
     }
-    return session_ != nullptr;
+    return model_ != nullptr;
   }
 
-  std::vector<float> Run(const std::vector<float>& tensor) {
-    wai::LearningModelBinding binding(session_);
+  // One session per image thread (2-4, long-lived – see ImagePool), sharing the loaded
+  // model: pictures are classified side by side instead of queueing for a single one.
+  wai::LearningModelSession SessionForThread() {
+    thread_local wai::LearningModelSession session{nullptr};
+    thread_local bool tried = false;
+    if (!tried) {
+      tried = true;
+      try {
+        session = wai::LearningModelSession(model_, wai::LearningModelDevice(wai::LearningModelDeviceKind::Cpu));
+      } catch (...) {
+        session = nullptr;
+      }
+    }
+    return session;
+  }
+
+  std::vector<float> Run(const wai::LearningModelSession& session, const std::vector<float>& tensor) {
+    wai::LearningModelBinding binding(session);
     binding.Bind(input_, wai::TensorFloat::CreateFromArray({1, 3, kSide, kSide}, tensor));
-    auto result = session_.Evaluate(binding, L"");
+    auto result = session.Evaluate(binding, L"");
     auto out = result.Outputs().Lookup(output_).as<wai::TensorFloat>().GetAsVectorView();
     std::vector<float> logits(out.Size());
     out.GetMany(0, logits);
@@ -718,9 +753,9 @@ class Classifier {
     return logits;
   }
 
-  std::mutex mutex_;
+  std::mutex mutex_;  // guards loading the model only
   bool tried_ = false;
-  wai::LearningModelSession session_{nullptr};
+  wai::LearningModel model_{nullptr};
   winrt::hstring input_;
   winrt::hstring output_;
 };
@@ -749,15 +784,25 @@ EncodableValue AnalyzeImage(const std::string& path, const std::vector<uint32_t>
     return EncodableValue(out);
   }
   auto stream = OpenFile(path);
+  // Opened and its header read once; the size decides how much work the picture gets.
+  wgi::BitmapDecoder decoder{nullptr};
   try {
-    out[EncodableValue("text")] = EncodableValue(OcrPicture(Decode(stream, OcrMaxSide(), kOcrMinSide)));
+    decoder = wgi::BitmapDecoder::CreateAsync(stream).get();
+  } catch (...) {
+    return EncodableValue(out);
+  }
+  const uint32_t side = (std::max)(decoder.PixelWidth(), decoder.PixelHeight());
+  // Icons and bullets: only shape guesses and false labels come out of them.
+  if (side > 0 && side < kMinPictureSide) return EncodableValue(out);
+  try {
+    out[EncodableValue("text")] = EncodableValue(OcrPicture(Decode(decoder, OcrMaxSide(), kOcrMinSide)));
   } catch (...) {
   }
   try {
-    stream.Seek(0);
     // ("small" is a macro in the Windows headers.)
-    const Pixels preview = ReadPixels(Decode(stream, 448));
-    out[EncodableValue("labels")] = EncodableValue(TopClasses(Classifier::Instance().Classify(preview), 20));
+    const Pixels preview = ReadPixels(Decode(decoder, 448));
+    out[EncodableValue("labels")] = EncodableValue(
+        TopClasses(Classifier::Instance().Classify(preview, side >= kMinCentreCropSide), 20));
   } catch (...) {
   }
   return EncodableValue(out);
