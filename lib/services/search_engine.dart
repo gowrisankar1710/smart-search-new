@@ -275,7 +275,47 @@ class SearchEngine {
     final objCand = _objectCandidates(objKeys);
     return _Run(this, re, toks.length == 1 ? toks.single.toLowerCase() : null, q, toks, _Candidates(this, toks), kinds,
         under, ext, exts, limit,
-        objCand: objCand, objKeys: {for (final k in objKeys) ...k});
+        objCand: objCand, objKeys: {for (final k in objKeys) ...k}, exactRe: exactPattern(q));
+  }
+
+  static final _symbol = RegExp(r'[^\p{L}\p{M}\p{N}\s]', unicode: true);
+  static final _alnum = RegExp(r'[\p{L}\p{M}\p{N}]', unicode: true);
+  static final _digit = RegExp(r'\d');
+
+  /// The query exactly as typed, symbols included ("71%"), for queries that have a symbol:
+  /// files containing it rank above files that only have the words ("71"). Case is
+  /// ignored and spaces may vary; a number must stand on its own ("71%" is not in
+  /// "171%" or "0.71%"), as must a word at either end. "%" may follow after a space ("71 %").
+  /// Null when the query has no symbol – the normal match is already the exact one.
+  @visibleForTesting
+  static RegExp? exactPattern(String q) {
+    q = q.trim();
+    if (!_symbol.hasMatch(q) || !_alnum.hasMatch(q)) return null;
+    final b = StringBuffer();
+    final first = q[0], last = q[q.length - 1];
+    if (_digit.hasMatch(first)) {
+      b.write(r'(?<![\p{L}\p{M}\p{N}]|\d[.,])');
+    } else if (_alnum.hasMatch(first)) {
+      b.write(r'(?<![\p{L}\p{M}\p{N}])');
+    }
+    for (var i = 0; i < q.length; i++) {
+      final c = q[i];
+      if (c.trim().isEmpty) {
+        if (i > 0 && q[i - 1].trim().isEmpty) continue;
+        b.write(r'\s+');
+      } else if (c == '%') {
+        if (i > 0 && _digit.hasMatch(q[i - 1])) b.write(r'[ \u00A0]?');
+        b.write('%');
+      } else {
+        b.write(RegExp.escape(c));
+      }
+    }
+    if (_digit.hasMatch(last)) {
+      b.write(r'(?![\p{L}\p{M}\p{N}]|[.,]\d)');
+    } else if (_alnum.hasMatch(last)) {
+      b.write(r'(?![\p{L}\p{M}\p{N}])');
+    }
+    return RegExp(b.toString(), caseSensitive: false, unicode: true);
   }
 
   /// Images showing EVERY thing named in the query ("woman saree" → people AND sari).
@@ -468,7 +508,7 @@ class _Candidates {
 /// One search in progress: scans names, then confirms candidate files' text, in slices.
 class _Run {
   _Run(this.e, this.re, this.single, this.query, this.toks, this.candidates, this.kinds, this.under, this.ext, this.exts, this.limit,
-      {required this.objCand, required this.objKeys, this.nameKeys, this.keyRes})
+      {required this.objCand, required this.objKeys, this.nameKeys, this.keyRes, this.exactRe})
       : qLower = toks.isEmpty ? query.toLowerCase() : toks.join(' ').toLowerCase(),
         typedExt = _typedExt(query);
 
@@ -489,6 +529,7 @@ class _Run {
   final String? single; // one typed word → fast plain "contains" on names
   final List<String>? nameKeys; // keyword search: each key, as names are compared (see [matchKey])
   final List<RegExp>? keyRes; // the same keywords, as found in a file's text
+  final RegExp? exactRe; // the query as typed, symbols included ("71%") – see SearchEngine.exactPattern
   final String query;
   final List<String> toks;
   final _Candidates candidates; // built in slices – a keystroke never blocks typing
@@ -518,6 +559,10 @@ class _Run {
   final _extCounts = <String, int>{};
 
   void _add(_Found h) {
+    final x = exactRe;
+    if (x != null && (h.inName || h.inContent)) {
+      h.exact = (h.inName && x.hasMatch(h.f.name)) || (h.inContent && x.hasMatch(h.f.content));
+    }
     found.add(h);
     _kindCounts[h.f.kind] = (_kindCounts[h.f.kind] ?? 0) + 1;
     _extCounts[h.f.ext] = (_extCounts[h.f.ext] ?? 0) + 1;
@@ -677,6 +722,8 @@ class _Run {
     // documents and the rest; best matches first in each group.
     final te = typedExt;
     int order(_Found a, _Found b) {
+      // The query exactly as typed ("71%") before files with only its words ("71").
+      if (a.exact != b.exact) return a.exact ? -1 : 1;
       if (te != null) {
         final ea = a.f.ext == te, eb = b.f.ext == te;
         if (ea != eb) return ea ? -1 : 1;
@@ -748,6 +795,7 @@ class _Found {
   final double score;
   final bool inName, inContent;
   final List<ImageLabel> objects;
+  bool exact = false; // has the query exactly as typed, symbols included
 }
 
 List<Map<String, int>> _tfBatch(List<String> contents) =>
