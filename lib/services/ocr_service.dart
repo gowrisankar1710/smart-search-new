@@ -45,7 +45,9 @@ abstract class OcrEngine {
 /// v5 (Windows v7): Hindi and Tamil text is read too (Tesseract with bundled models).
 /// Windows v8: a second, black-and-white look at pictures with text (large bold prices
 /// in shopping screenshots were missed).
-final int kOcrVersion = Platform.isWindows ? 8 : 5;
+/// v6 (Windows v9): objects – Windows maps the model's classes onto jewellery, watches,
+/// shoes, bags, glasses, furniture…; macOS adds a face-and-neck close-up (worn jewellery).
+final int kOcrVersion = Platform.isWindows ? 9 : 6;
 
 /// Hindi and Tamil text. Neither Apple Vision nor Windows OCR reads these scripts, so
 /// Tesseract reads every picture, scanned page and video frame as well, with the models

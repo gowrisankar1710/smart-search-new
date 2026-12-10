@@ -19,7 +19,33 @@ const _aliases = <String, List<String>>{
   'clothe': ['clothing'], 'clothes': ['clothing'], 'clothing': ['clothing'], 'outfit': ['clothing'],
   'cloth': ['textile', 'clothing'], 'fabric': ['textile'], 'silk': ['textile'],
   'jewellery': ['jewelry'], 'jewelry': ['jewelry'], 'jewel': ['jewelry'],
+  // Kinds of jewellery: the classifiers know "jewelry" (and Windows "necklace"), not
+  // each piece. "Ornaments" is how jewellery is often called in India.
+  'necklace': ['jewelry'], 'ornament': ['jewelry'], 'ring': ['jewelry'], 'earring': ['jewelry'],
+  'bracelet': ['jewelry'], 'bangle': ['jewelry'], 'pendant': ['jewelry'], 'chain': ['jewelry'],
+  'anklet': ['jewelry'], 'jhumka': ['jewelry'], 'diamond': ['jewelry'],
   'tie': ['necktie'],
+  // accessories
+  'watch': ['watch'], 'wristwatch': ['watch'], 'clock': ['clock'],
+  'shoe': ['shoes', 'footwear'], 'footwear': ['footwear'], 'sneaker': ['sneaker', 'shoes'],
+  'sandal': ['sandal', 'footwear'], 'slipper': ['footwear'], 'chappal': ['sandal', 'footwear'], 'boot': ['boot', 'footwear'],
+  'bag': ['bag', 'purse', 'backpack'], 'handbag': ['purse', 'bag'], 'purse': ['purse', 'bag'],
+  'backpack': ['backpack'], 'wallet': ['wallet'], 'luggage': ['luggage'], 'suitcase': ['luggage'],
+  'glasses': ['eyeglasses', 'sunglasses'], 'spectacles': ['eyeglasses'], 'specs': ['eyeglasses'],
+  'eyeglasses': ['eyeglasses'], 'sunglasses': ['sunglasses'], 'goggles': ['sunglasses'],
+  'hat': ['hat', 'headgear'], 'cap': ['hat', 'headgear'], 'helmet': ['helmet'],
+  'makeup': ['cosmetic_tool'], 'cosmetic': ['cosmetic_tool'], 'lipstick': ['cosmetic_tool'],
+  // home
+  'furniture': ['furniture'], 'chair': ['chair'], 'table': ['table'], 'desk': ['desk'],
+  'sofa': ['sofa'], 'couch': ['sofa'], 'bed': ['bed'],
+  'bottle': ['bottle'], 'cup': ['cup', 'mug'], 'mug': ['mug', 'cup'], 'kettle': ['teapot'], 'teapot': ['teapot'],
+  'utensil': ['utensil', 'cookware'], 'cookware': ['cookware'], 'pan': ['pan', 'cookware'], 'kitchen': ['kitchen'],
+  'tv': ['television'], 'television': ['television'], 'monitor': ['computer_monitor'],
+  'keyboard': ['computer_keyboard'], 'camera': ['camera'], 'headphone': ['headphones'], 'microphone': ['microphone'],
+  'instrument': ['musical_instrument'], 'music': ['musical_instrument'], 'guitar': ['guitar'],
+  'piano': ['piano'], 'violin': ['violin'], 'drum': ['drum'],
+  'ball': ['ball'], 'football': ['football'], 'book': ['book'], 'toy': ['toy'], 'umbrella': ['umbrella'],
+  'tool': ['tool'], 'hammer': ['hammer'],
   // people
   'person': ['people'], 'people': ['people'], 'human': ['people'],
   'woman': ['people', 'adult'], 'women': ['people', 'adult'], 'lady': ['people', 'adult'],

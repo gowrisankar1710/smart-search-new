@@ -228,6 +228,49 @@ const _objects = <int, List<String>>{
   // buildings & places
   497: ['building'], 663: ['building'], 668: ['building'], 698: ['building'], 832: ['building'],
   483: ['building'], 821: ['bridge'], 839: ['bridge'], 888: ['bridge'],
+  // jewellery & accessories – the macOS classifier's words ("jewelry", "watch",
+  // "footwear", "bag", "eyeglasses", "headgear"…), so a search finds the same on both.
+  679: ['jewelry', 'necklace'], 584: ['jewelry'], 451: ['jewelry'],
+  531: ['watch'], 826: ['watch', 'stopwatch'], 409: ['clock'], 530: ['clock'], 892: ['clock'],
+  502: ['footwear', 'shoes'], 514: ['footwear', 'shoes', 'boot'], 630: ['footwear', 'shoes'],
+  770: ['footwear', 'shoes', 'sneaker'], 774: ['footwear', 'shoes', 'sandal'],
+  414: ['bag', 'backpack'], 636: ['bag'], 728: ['bag'], 748: ['bag', 'purse'], 893: ['wallet'],
+  836: ['eyeglasses', 'sunglasses'], 837: ['eyeglasses', 'sunglasses'],
+  433: ['headgear', 'hat'], 452: ['headgear', 'hat'], 515: ['headgear', 'hat', 'cowboy_hat'],
+  667: ['headgear', 'hat'], 793: ['headgear', 'hat'], 808: ['headgear', 'hat'],
+  518: ['headgear', 'helmet'], 560: ['headgear', 'helmet'],
+  629: ['cosmetic_tool'], 551: ['cosmetic_tool'], 585: ['cosmetic_tool'], 631: ['cosmetic_tool'], 711: ['cosmetic_tool'],
+  // furniture
+  423: ['furniture', 'chair'], 559: ['furniture', 'chair'], 765: ['furniture', 'chair'], 857: ['furniture', 'chair'],
+  526: ['furniture', 'desk', 'table'], 532: ['furniture', 'table'], 831: ['furniture', 'sofa'],
+  431: ['furniture', 'bed'], 516: ['furniture', 'bed'], 520: ['furniture', 'bed'],
+  453: ['furniture'], 492: ['furniture'], 493: ['furniture'], 495: ['furniture'], 548: ['furniture'],
+  648: ['furniture'], 894: ['furniture'],
+  // bottles, cups, kitchen
+  440: ['bottle'], 720: ['bottle'], 737: ['bottle'], 898: ['bottle'], 899: ['bottle'], 901: ['bottle'],
+  907: ['bottle', 'wine_bottle'],
+  504: ['cup', 'mug'], 968: ['cup'], 572: ['cup'], 849: ['teapot', 'tableware'],
+  659: ['tableware'], 809: ['tableware'], 923: ['tableware'],
+  567: ['cookware', 'pan'], 909: ['cookware', 'pan'], 469: ['cookware'], 521: ['cookware'], 544: ['cookware'],
+  618: ['utensil'], 813: ['utensil'],
+  651: ['kitchen'], 760: ['kitchen'], 827: ['kitchen'], 534: ['kitchen'], 859: ['kitchen'],
+  // electronics (487 cellular_telephone, 527/620/681 computers: above)
+  528: ['phone'], 508: ['computer', 'computer_keyboard'], 878: ['computer_keyboard'],
+  664: ['computer', 'computer_monitor'], 673: ['computer_mouse'], 851: ['television'], 782: ['television'],
+  732: ['camera'], 759: ['camera'], 650: ['microphone'],
+  // music, sport, toys, tools
+  402: ['musical_instrument', 'guitar'], 546: ['musical_instrument', 'guitar'],
+  579: ['musical_instrument', 'piano'], 881: ['musical_instrument', 'piano'],
+  889: ['musical_instrument', 'violin', 'string_instrument'], 486: ['musical_instrument', 'string_instrument'],
+  420: ['musical_instrument', 'string_instrument'], 594: ['musical_instrument', 'string_instrument'],
+  541: ['musical_instrument', 'drum'], 822: ['musical_instrument', 'drum'], 776: ['musical_instrument', 'saxophone'],
+  401: ['musical_instrument'], 432: ['musical_instrument'], 513: ['musical_instrument'], 558: ['musical_instrument'],
+  566: ['musical_instrument'], 593: ['musical_instrument'], 683: ['musical_instrument'], 687: ['musical_instrument'],
+  875: ['musical_instrument'], 642: ['musical_instrument', 'xylophone'],
+  429: ['ball', 'baseball'], 430: ['ball', 'basketball'], 522: ['ball'], 574: ['ball', 'golf_ball'],
+  722: ['ball'], 768: ['ball'], 805: ['ball', 'football'], 852: ['ball'], 890: ['ball', 'volleyball'],
+  921: ['book'], 917: ['book'], 850: ['toy'], 611: ['toy'], 879: ['umbrella'],
+  587: ['tool', 'hammer'], 784: ['tool'], 740: ['tool'], 792: ['tool'], 596: ['tool'],
   // nature
   970: ['mountain'], 979: ['mountain', 'valley'], 980: ['mountain'],
   972: ['rocks', 'cliff'], 976: ['rocks', 'cliff'], 825: ['rocks'],
@@ -250,6 +293,8 @@ List<ImageLabel> labelsFromImagenet(Iterable<(int, double)> top) {
     }
     if (_drapedGarments.contains(i)) add('sari', p * _sariShare);
     if (_wornGarments.contains(i)) add('people', p * _peopleShare);
+    // A chain is often a necklace in a photo, but not always (a bike chain): half counts.
+    if (i == 488) add('jewelry', p * 0.5);
     if (_in(i, 948, 957)) add('fruit', p);
     if (_in(i, 936, 947)) add('vegetable', p);
     if (_in(i, 923, 969)) add('food', p);
