@@ -1135,13 +1135,11 @@ class Indexer {
         // PDFs with a text layer and some pages without: the pages OCR reads (0-based).
         final ocrPagesOf = <IndexedFile, List<int>>{};
 
-        {
-          // Only where a copy saves real time: costly types (PDF, Office, zip) or files of
-          // 64 KB+. A small text file costs as much to fingerprint as to read, and on a
-          // real home folder 63% of all files share a type and size with another – most
-          // of them small .json/.plist/.txt – which held reading back for seconds.
-          bool worthComparing(IndexedFile f) =>
-              f.ext != 'rar' && (extractionCostFactor(f.ext) >= 2 || f.size >= 64 * 1024);
+        /// Identical copies in [q] (same type, size and name, and the same bytes): read
+        /// one, the others take its result – now if it was read in an earlier run
+        /// ([readOk]), or when it is read. Returns the copies, to leave out of [q].
+        Future<Set<IndexedFile>> findCopies(List<IndexedFile> q,
+            {required bool Function(IndexedFile) worthComparing, required bool Function(IndexedFile) readOk}) async {
           // A copy has the same type, size and name ("report.pdf" in Downloads and in
           // Documents; "report (1).pdf", "report - Copy.pdf"). Requiring the name too
           // keeps the comparing to real copies – type and size alone sent thousands of
@@ -1150,12 +1148,12 @@ class Indexer {
           // for one another.
           String copyKey(IndexedFile f) => '${f.ext}|${f.size}|${copyName(f.name)}';
           final sameSize = <String, List<IndexedFile>>{};
-          for (final f in textQ) {
+          for (final f in q) {
             if (worthComparing(f)) (sameSize[copyKey(f)] ??= []).add(f);
           }
           final readBefore = <String, List<IndexedFile>>{};
           for (final f in store.files.values) {
-            if (f.status != IndexStatus.indexed || f.source != ContentSource.text || f.content.isEmpty) continue;
+            if (f.status != IndexStatus.indexed || !readOk(f)) continue;
             final k = copyKey(f);
             if (sameSize.containsKey(k)) (readBefore[k] ??= []).add(f);
           }
@@ -1168,7 +1166,8 @@ class Indexer {
                 ...e.value,
               ],
           ];
-          prepTotal = toPrint.length;
+          final base = prepTotal;
+          prepTotal += toPrint.length;
           final prints = <IndexedFile, String?>{};
           const together = 64;
           for (var i = 0; i < toPrint.length && !_cancelled; i += together) {
@@ -1177,7 +1176,7 @@ class Indexer {
             for (var j = 0; j < part.length; j++) {
               prints[part[j]] = fps[j];
             }
-            prepDone = i + part.length;
+            prepDone = base + i + part.length;
             emit();
           }
           final copies = <IndexedFile>{};
@@ -1205,6 +1204,17 @@ class Indexer {
               }
             }
           }
+          return copies;
+        }
+
+        {
+          // Only where a copy saves real time: costly types (PDF, Office, zip) or files of
+          // 64 KB+. A small text file costs as much to fingerprint as to read, and on a
+          // real home folder 63% of all files share a type and size with another – most
+          // of them small .json/.plist/.txt – which held reading back for seconds.
+          final copies = await findCopies(textQ,
+              worthComparing: (f) => f.ext != 'rar' && (extractionCostFactor(f.ext) >= 2 || f.size >= 64 * 1024),
+              readOk: (f) => f.source == ContentSource.text && f.content.isNotEmpty);
           textQ.removeWhere(copies.contains);
         }
 
@@ -1262,6 +1272,16 @@ class Indexer {
             skippedCount++;
             pending--;
           }
+        }
+        // Pictures: copies of every size. Reading one costs 20 ms (macOS) to 200 ms+
+        // (Windows OCR) – far more than fingerprinting it, which for a picture under
+        // 64 KB reads all of it. On a developer's disk most pictures are copies (build
+        // folders, @2x/@3x sets…): 67 % of 8,725 PNGs measured.
+        if (ocrQ.isNotEmpty) {
+          final copies = await findCopies(ocrQ,
+              worthComparing: (f) => isOcrCandidate(f.ext), readOk: (f) => f.source == ContentSource.ocr);
+          if (copies.isNotEmpty) ocrQ.removeWhere(copies.contains);
+          if (copies.isNotEmpty) AnalysisLog.add('pictures: ${copies.length} identical copies take the result of the one read');
         }
         ocrQ.sort(bySize);
         final (ocrByType, ocrTypes) =

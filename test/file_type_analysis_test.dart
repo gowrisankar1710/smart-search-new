@@ -411,4 +411,31 @@ void main() {
     );
     expect(video.startedAfter, [45, 45], reason: 'every PDF, text file and PNG first');
   });
+
+  test('identical pictures are read once: every copy gets the text', () async {
+    final dir = await Directory.systemTemp.createTemp('piccopies');
+    addTearDown(() => dir.delete(recursive: true));
+    final icon = List.filled(3000, 9);
+    for (var i = 0; i < 12; i++) {
+      final d = Directory('${dir.path}/build_$i')..createSync();
+      File('${d.path}/ic_launcher.png').writeAsBytesSync(icon); // the same picture 12 times
+    }
+    File('${dir.path}/ic_launcher (1).png').writeAsBytesSync(icon); // a renamed copy too
+    // Same name and size, different bytes: not a copy.
+    File('${dir.path}/build_0/../other_ic.png').writeAsBytesSync(List.filled(3000, 5));
+    final lookalike = Directory('${dir.path}/x')..createSync();
+    File('${lookalike.path}/ic_launcher.png').writeAsBytesSync(List.filled(3000, 4));
+
+    final engine = _RecordingEngine();
+    final ocr = _ConcurrencyOcrEngine(() => 0);
+    await Indexer(IndexStore(), engine, ocr).run(
+      roots: [ScanRoot(dir.path, 'Test')],
+      skipPaths: const [],
+      onProgress: (_) {},
+      videos: false,
+      maxWorkers: 2,
+    );
+    expect(ocr.read, 3, reason: 'one of the 13 copies, the look-alike and the other picture');
+    expect(engine.find('screenshot').hits.length, 15, reason: 'every copy is searchable by its text');
+  });
 }
