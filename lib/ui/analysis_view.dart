@@ -815,7 +815,7 @@ class _StepDot extends StatelessWidget {
 }
 
 /// Live figures of the analysis: every file found and the overall speed, then each
-/// queue – the 10 priority types, PDFs (read alongside from the start) and the other
+/// queue – the priority types, PDFs (read alongside from the start) and the other
 /// types – with its own progress, speed and time left.
 class _PerfGrid extends StatelessWidget {
   const _PerfGrid({required this.progress, required this.analysed, required this.reading});

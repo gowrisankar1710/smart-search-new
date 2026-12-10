@@ -110,11 +110,14 @@ void main() {
     ];
     final (ordered, types) = groupByType(files, (f) => extensionOf(f.$1), (f) => f.$2);
     expect(types, ['docx', 'txt', 'jpg', 'dart']);
-    // The 10 priority types are handed out first, in their listed order; then PDFs
-    // (read by their own readers from the start), then the rest.
+    // The priority types are handed out first, in their listed order; then PDFs (read by
+    // their own readers from the start), then .png .jpg .jpeg, then the rest; .zip last.
     final (_, prio) = groupByType(
-        ['zip', 'png', 'md', 'xml', 'json', 'rar', 'html', 'txt', 'csv', 'pptx', 'xlsx', 'docx', 'pdf'], (e) => e, (_) => 1.0);
-    expect(prio, [...priorityExtensions, 'pdf', 'png', 'md']);
+        ['zip', 'png', 'md', 'jpeg', 'xml', 'json', 'rar', 'html', 'txt', 'csv', 'pptx', 'xlsx', 'docx', 'pdf', 'jpg'],
+        (e) => e,
+        (_) => 1.0);
+    expect(prio, [...priorityExtensions, 'pdf', 'png', 'jpg', 'jpeg', 'md', 'zip']);
+    expect(priorityExtensions, isNot(contains('zip')));
     // Within a type the given order is kept.
     expect(ordered.map((f) => f.$1), ['report.docx', 'a.txt', 'b.txt', 'notes.txt', 'photo.jpg', 'main.dart']);
     expect(typeLabel('pdf'), '.pdf');
@@ -211,7 +214,7 @@ void main() {
     expect(one.extCounts, {'txt': 1, 'md': 1});
   });
 
-  test('the 10 priority types are analysed before any other type, with several readers', () async {
+  test('the priority types are analysed before any other type, .zip after every other, with several readers', () async {
     final dir = await Directory.systemTemp.createTemp('prio');
     addTearDown(() => dir.delete(recursive: true));
     void make(String ext, int n, String body) {
@@ -229,6 +232,7 @@ void main() {
     make('csv', 6, 'a,b,c');
     for (var i = 0; i < 3; i++) {
       File('${dir.path}/img_$i.png').writeAsBytesSync([1, 2, 3]);
+      File('${dir.path}/photo_$i.jpg').writeAsBytesSync([4, 5, 6, i]);
     }
     final zip = Archive()..addFile(ArchiveFile('inside/report.pdf', 3, [1, 2, 3]));
     File('${dir.path}/bundle.zip').writeAsBytesSync(ZipEncoder().encode(zip)!);
@@ -245,16 +249,19 @@ void main() {
     );
 
     final read = engine.read;
-    // Every file of the 10 priority types is read before any other type is started –
+    // Every file of the priority types is read before any other type is started –
     // images included. (Within them readers work in parallel, so which finishes first
     // varies; the order they are handed out in is checked by groupByType's test.)
     final lastPriority = read.lastIndexWhere(isPriorityType);
     final firstOther = read.indexWhere((e) => !isPriorityType(e));
     expect(lastPriority, lessThan(firstOther), reason: '$read');
-    expect(read.where(isPriorityType).length, 6 + 8 + 6 + 6 + 6 + 1);
-    expect(read.skip(lastPriority + 1).toSet(), {'md', 'png'});
-    // .png comes right after the 10 priority types: every .png before any other type.
+    expect(read.where(isPriorityType).length, 6 + 8 + 6 + 6 + 6);
+    expect(read.skip(lastPriority + 1).toSet(), {'md', 'png', 'jpg', 'zip'});
+    // .png and .jpg come right after the priority types: all of them before any other type.
     expect(read.lastIndexOf('png'), lessThan(read.indexOf('md')), reason: '$read');
+    expect(read.lastIndexOf('jpg'), lessThan(read.indexOf('md')), reason: '$read');
+    // .zip is no longer a priority type: it goes after every other type.
+    expect(read.last, 'zip', reason: '$read');
   });
 
   test('identical copies are read once, failures retried once, locked PDFs skipped', () async {

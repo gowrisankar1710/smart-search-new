@@ -107,7 +107,7 @@ class TypeProgress {
 
 /// The three queues of an analysis, each tracked on its own.
 enum AnalysisQueue {
-  priority('Priority types', '10 types: .docx .xlsx .pptx .csv .txt .html .rar .json .xml .zip'),
+  priority('Priority types', '9 types: .docx .xlsx .pptx .csv .txt .html .rar .json .xml'),
   pdf('PDF documents', 'Highest priority: own readers, from the start'),
   other('Other types', 'After the priority types');
 
@@ -1333,8 +1333,9 @@ class Indexer {
         };
 
         // ---- two queues: the priority types (then the rest), and PDFs alongside ----
-        // Group 0 is the 10 types of [priorityExtensions]; group 1 is
-        // [nextPriorityExtensions] (.png); group 2 is every other type but PDF. Readers
+        // Group 0 is the types of [priorityExtensions]; group 1 is
+        // [nextPriorityExtensions] (.png .jpg .jpeg); group 2 is every other type but PDF;
+        // group 3 is [lastExtensions] (.zip), with videos after all of them. Readers
         // read group 0 together, in priority order and in parallel; no file of a later
         // group – images included – is touched until every file of the one before is
         // analysed. PDFs are in neither: their own queue and readers run from the start,
@@ -1362,7 +1363,9 @@ class Indexer {
             ? -1
             : isPriorityType(ext)
                 ? 0
-                : (isNextPriorityType(ext) ? 1 : 2);
+                : isNextPriorityType(ext)
+                    ? 1
+                    : (isLastType(ext) ? 3 : 2);
 
         /// The group being read: 0 while any priority file is queued or being read.
         /// PDFs don't count – they never hold the others up.
@@ -1641,8 +1644,8 @@ class Indexer {
         // While PDFs are being analysed, pictures run at the same time on their usual
         // lanes (normal priority). Once every PDF is read, they get the highest priority:
         // more lanes (see [pictureLanes]). Re-checked before every picture, so the share
-        // follows what is left. The order of types is unchanged: the 10 priority types,
-        // then .png, then the rest; videos last of all.
+        // follows what is left. The order of types is unchanged: the priority types,
+        // then .png .jpg .jpeg, then the rest; .zip and videos last of all.
         var imgOcrBusy = 0; // OCR lanes reading a picture (not a PDF's pages) now
         var pdfsDoneLogged = false;
         bool pdfsLeft() {

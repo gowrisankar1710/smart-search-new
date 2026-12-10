@@ -153,11 +153,20 @@ int typeTier(String ext) {
 }
 
 /// File types analysed first, in this order, in parallel; then [nextPriorityExtensions];
-/// every other type follows once those are done too (see [typeOrder]). PDFs are not among them: they have a
-/// queue and readers of their own that run alongside from the start ([isBackgroundPdf]).
+/// every other type follows once those are done too, and [lastExtensions] (and videos)
+/// after everything else (see [typeOrder]). PDFs are not among them: they have a queue and
+/// readers of their own that run alongside from the start ([isBackgroundPdf]).
 const priorityExtensions = <String>[
-  'docx', 'xlsx', 'pptx', 'csv', 'txt', 'html', 'rar', 'json', 'xml', 'zip',
+  'docx', 'xlsx', 'pptx', 'csv', 'txt', 'html', 'rar', 'json', 'xml',
 ];
+
+/// Lowest priority, with videos: analysed once every other type is done. A .zip is
+/// unpacked and every document inside it read – one can take tens of seconds (a 120 MB
+/// zip of spreadsheets: 23 s).
+const lastExtensions = <String>{'zip'};
+
+/// One of [lastExtensions]: analysed after every other type.
+bool isLastType(String ext) => lastExtensions.contains(ext);
 
 /// PDFs are read for their text only: no OCR, no page rendered to an image, nothing in
 /// their pictures looked at. A PDF without a text layer (a scan) is marked "No
@@ -167,21 +176,21 @@ const bool kPdfOcr = false;
 /// PDFs are analysed in a queue of their own, from the start and alongside everything
 /// else – never holding up the priority types or the others.
 bool isBackgroundPdf(String ext) => ext == 'pdf';
-/// Analysed right after the 10 [priorityExtensions] are done, before any other type.
-const nextPriorityExtensions = <String>['png'];
+/// Analysed right after the [priorityExtensions] are done, before any other type.
+const nextPriorityExtensions = <String>['png', 'jpg', 'jpeg'];
 final _nextRank = {for (var i = 0; i < nextPriorityExtensions.length; i++) nextPriorityExtensions[i]: i};
 
-/// One of [nextPriorityExtensions]: analysed after the 10 priority types, before the rest.
+/// One of [nextPriorityExtensions]: analysed after the priority types, before the rest.
 bool isNextPriorityType(String ext) => _nextRank.containsKey(ext);
 
 final _priorityRank = {for (var i = 0; i < priorityExtensions.length; i++) priorityExtensions[i]: i};
 
-/// One of the 10 [priorityExtensions]: analysed before any other type except PDF.
+/// One of the [priorityExtensions]: analysed before any other type except PDF.
 bool isPriorityType(String ext) => _priorityRank.containsKey(ext);
 
 /// Position of [ext] in the analysis order: [priorityExtensions] first, in their listed
 /// order, then PDF (read alongside from the start), then [nextPriorityExtensions], then
-/// the rest by [typeTier].
+/// the rest by [typeTier]; [lastExtensions] with videos, last.
 int typeOrder(String ext) {
   final n = priorityExtensions.length;
   final r = _priorityRank[ext];
@@ -189,7 +198,9 @@ int typeOrder(String ext) {
   if (isBackgroundPdf(ext)) return n;
   final x = _nextRank[ext];
   if (x != null) return n + 1 + x;
-  return n + 1 + nextPriorityExtensions.length + typeTier(ext);
+  final rest = n + 1 + nextPriorityExtensions.length;
+  if (isLastType(ext)) return rest + typeTier('mp4'); // the videos' place
+  return rest + typeTier(ext);
 }
 
 /// [files] grouped by extension, one type after another: types in [typeOrder], and
