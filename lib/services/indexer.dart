@@ -108,7 +108,7 @@ class TypeProgress {
 /// The three queues of an analysis, each tracked on its own.
 enum AnalysisQueue {
   priority('Priority types', '10 types: .docx .xlsx .pptx .csv .txt .html .rar .json .xml .zip'),
-  pdf('PDF documents', 'Own readers, alongside from the start'),
+  pdf('PDF documents', 'Highest priority: own readers, from the start'),
   other('Other types', 'After the priority types');
 
   const AnalysisQueue(this.label, this.detail);
@@ -197,6 +197,33 @@ class PdfProgress {
 
 /// A PDF this size or more counts as large.
 const kLargePdfBytes = 10 * 1024 * 1024;
+
+/// How much PDF work is left while pictures are read alongside.
+enum PdfBacklog {
+  /// More PDFs left (queued or being read) than there are PDF readers.
+  queued,
+
+  /// Only the last few, one per PDF reader at most.
+  reading,
+
+  /// Every PDF is read.
+  none,
+}
+
+/// OCR lanes that may read pictures (.png first) at once, of [lanes], while PDFs are
+/// read alongside. PDFs have the highest priority, so pictures get a smaller share – but
+/// never none, so they keep moving:
+///  • PDFs queued: a third of the lanes (at least one) – most of the CPU stays with PDFs;
+///  • only the last PDFs being read: all lanes but one – they are almost done;
+///  • no PDFs left: every lane.
+int imageOcrShare(int lanes, PdfBacklog backlog) {
+  final n = max(1, lanes);
+  return switch (backlog) {
+    PdfBacklog.queued => max(1, n ~/ 3),
+    PdfBacklog.reading => max(1, n - 1),
+    PdfBacklog.none => n,
+  };
+}
 
 class IndexProgress {
   const IndexProgress({
@@ -1593,6 +1620,32 @@ class Indexer {
           }
         }
 
+        // ---- PDFs first, pictures alongside: how many OCR lanes may read pictures.
+        // PDFs and pictures run at the same time, but while PDFs are left the pictures get
+        // a smaller share of the OCR lanes – never none – so PDFs keep most of the CPU
+        // (see [imageOcrShare]). The moment the last PDF is read, pictures get every lane.
+        var imgOcrBusy = 0; // OCR lanes reading a picture (not a PDF's pages) now
+        var pdfsDoneLogged = false;
+        PdfBacklog pdfBacklog() {
+          // PDFs not yet finished: queued plus being read. A reader can take many PDFs in
+          // one batch, so an empty queue alone doesn't mean they are nearly done.
+          var left = 0;
+          for (final e in inFlight.entries) {
+            if (isBackgroundPdf(e.key)) left += e.value;
+          }
+          for (var i = pi; i < pdfQ.length && left <= pdfLaneCount; i++) {
+            if (pdfQ[i].status == IndexStatus.pending) left++;
+          }
+          if (left > max(1, pdfLaneCount)) return PdfBacklog.queued;
+          if (left > 0) return PdfBacklog.reading;
+          // Scanned PDFs waiting for OCR are PDFs too (only with [kPdfOcr]).
+          for (var i = oi; i < ocrQ.length; i++) {
+            final f = ocrQ[i];
+            if (isBackgroundPdf(f.ext) && f.status == IndexStatus.pending) return PdfBacklog.reading;
+          }
+          return PdfBacklog.none;
+        }
+
         Future<void> ocrLane() async {
           while (!timeUp()) {
             if (oi >= ocrQ.length) {
@@ -1610,8 +1663,24 @@ class Indexer {
               await Future<void>.delayed(const Duration(milliseconds: 60));
               continue;
             }
+            final picture = !isBackgroundPdf(next.ext);
+            if (next.status == IndexStatus.pending && picture) {
+              final backlog = pdfBacklog();
+              if (imgOcrBusy >= imageOcrShare(ocrLaneCount, backlog)) {
+                // PDFs have priority: this lane waits while the pictures' share is in use.
+                // The other lanes keep reading pictures – they never all stop.
+                await Future<void>.delayed(const Duration(milliseconds: 60));
+                continue;
+              }
+              if (backlog == PdfBacklog.none && !pdfsDoneLogged && pdfQ.isNotEmpty) {
+                pdfsDoneLogged = true;
+                AnalysisLog.add('PDFs done after ${(analysisClock.elapsedMilliseconds / 1000).toStringAsFixed(1)} s: '
+                    'pictures now get all $ocrLaneCount OCR lanes');
+              }
+            }
             final f = ocrQ[oi++];
             if (f.status != IndexStatus.pending) continue;
+            if (picture) imgOcrBusy++;
             final ots = statsOf(f.ext);
             if (ots.startMs < 0) ots.startMs = analysisClock.elapsedMilliseconds;
             final ocrClock = Stopwatch()..start();
@@ -1664,6 +1733,7 @@ class Indexer {
             } finally {
               busy--;
               flying(f.ext, -1);
+              if (picture) imgOcrBusy--;
             }
             if (again) continue;
             ots
