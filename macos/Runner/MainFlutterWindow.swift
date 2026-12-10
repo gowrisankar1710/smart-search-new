@@ -96,30 +96,38 @@ enum VisionOcr {
     if url.pathExtension.lowercased() == "pdf" {
       return ["text": recognizePdf(url: url, pages: pages), "labels": [[Any]]()]
     }
+    let none: [String: Any] = ["text": "", "labels": [[Any]]()]
     return autoreleasepool {
-      guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
-            let image = decode(src)
-      else { return ["text": "", "labels": [[Any]]()] }
-      let handler = VNImageRequestHandler(cgImage: image, orientation: orientation(src), options: [:])
+      // Size and orientation from the file's header – nothing decoded yet.
+      guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return none }
+      let info = header(src)
+      // Icons and bullets: Vision reads only shape guesses ("X", "Q", "+") and false
+      // labels in them. Their name stays searchable.
+      if info.side > 0 && info.side < minSide { return none }
+      guard let image = decode(src, side: info.side) else { return none }
+      let up = info.orientation
+      let closeUps = info.side >= minCloseUpSide
+      let handler = VNImageRequestHandler(cgImage: image, orientation: up, options: [:])
       let text = textRequest()
       let classify = VNClassifyImageRequest()
       let salient = VNGenerateObjectnessBasedSaliencyImageRequest()
       let people = VNDetectHumanRectanglesRequest()
       if #available(macOS 12.0, *) { people.upperBodyOnly = false }
-      try? handler.perform([text, classify, salient, people])
+      try? handler.perform(closeUps ? [text, classify, salient, people] : [text, classify])
       let lines = (text.results ?? []).compactMap { $0.topCandidates(1).first?.string }
-        + IndicOcr.lines(image, orientation: orientation(src))
+        + IndicOcr.lines(image, orientation: up)
 
       // Whole picture first, then close-ups of people and the main objects: small
       // subjects (a bird on a rock, a saree on a person) score far higher on their own.
       var best: [String: Float] = [:]
       for o in classify.results ?? [] where o.confidence >= labelFloor { best[o.identifier] = o.confidence }
-      let boxes = (people.results ?? []).map { $0.boundingBox }
-        + (salient.results?.first?.salientObjects ?? []).map { $0.boundingBox }
+      let boxes = closeUps
+        ? (people.results ?? []).map { $0.boundingBox } + (salient.results?.first?.salientObjects ?? []).map { $0.boundingBox }
+        : []
       for box in cropRegions(boxes) {
-        guard let part = crop(image, box, orientation: orientation(src)) else { continue }
+        guard let part = crop(image, box, orientation: up) else { continue }
         let r = VNClassifyImageRequest()
-        try? VNImageRequestHandler(cgImage: part, orientation: orientation(src), options: [:]).perform([r])
+        try? VNImageRequestHandler(cgImage: part, orientation: up, options: [:]).perform([r])
         for o in r.results ?? [] {
           let c = o.confidence * 0.9 // a close-up is a little less sure than the whole view
           if c >= labelFloor { best[o.identifier] = max(best[o.identifier] ?? 0, c) }
@@ -134,13 +142,31 @@ enum VisionOcr {
   /// this size and the whole analysis takes a fraction of the time.
   private static let maxSide = 2560
 
-  /// The first image, scaled down if large. The pixels keep their stored orientation
-  /// (no transform), so `orientation(src)` and `crop` still apply.
-  private static func decode(_ src: CGImageSource) -> CGImage? {
+  /// Pictures smaller than this (longest side, pixels) aren't analysed. Measured on 3,000
+  /// PNGs: below 32 px (27 % of them, nearly all icons) Vision read only shape guesses
+  /// and labelled transparent icons "night sky" – each for ~26 ms.
+  private static let minSide = 32
+
+  /// Close-ups (saliency, people, up to 3 crops classified) from this size up. Below it a
+  /// crop is a few dozen pixels: measured, they added only false labels ("sky") while
+  /// doubling the time (72 → 31 ms at 32–63 px, 84 → 45 ms at 128–255 px).
+  private static let minCloseUpSide = 256
+
+  /// Longest side and orientation, from one read of the header.
+  private static func header(_ src: CGImageSource) -> (side: Int, orientation: CGImagePropertyOrientation) {
     let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
     let w = props?[kCGImagePropertyPixelWidth] as? Int ?? 0
     let h = props?[kCGImagePropertyPixelHeight] as? Int ?? 0
-    if max(w, h) > maxSide {
+    let raw = props?[kCGImagePropertyOrientation] as? UInt32 ?? 1
+    return (max(w, h), CGImagePropertyOrientation(rawValue: raw) ?? .up)
+  }
+
+  /// The first image, decoded once (Vision and every close-up share the pixels instead
+  /// of each decoding the file again), scaled down if large. The pixels keep their stored
+  /// orientation (no transform), so `orientation` and `crop` still apply.
+  private static func decode(_ src: CGImageSource, side: Int? = nil) -> CGImage? {
+    let side = side ?? header(src).side
+    if side > maxSide {
       let options: [CFString: Any] = [
         kCGImageSourceCreateThumbnailFromImageAlways: true,
         kCGImageSourceThumbnailMaxPixelSize: maxSide,
@@ -149,13 +175,11 @@ enum VisionOcr {
       ]
       if let small = CGImageSourceCreateThumbnailAtIndex(src, 0, options as CFDictionary) { return small }
     }
-    return CGImageSourceCreateImageAtIndex(src, 0, nil)
+    return CGImageSourceCreateImageAtIndex(src, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
   }
 
   private static func orientation(_ src: CGImageSource) -> CGImagePropertyOrientation {
-    let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
-    let raw = props?[kCGImagePropertyOrientation] as? UInt32 ?? 1
-    return CGImagePropertyOrientation(rawValue: raw) ?? .up
+    header(src).orientation
   }
 
   /// Padded, de-duplicated regions worth a close look (normalised, lower-left origin).
