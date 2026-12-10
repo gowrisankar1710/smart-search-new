@@ -12,9 +12,13 @@ import '../core/indexed_file.dart';
 
 /// What was read from one image: its text and what it shows.
 class ImageReading {
-  const ImageReading(this.text, [this.labels = const []]);
+  const ImageReading(this.text, [this.labels = const [], this.steps]);
   final String text;
   final List<ImageLabel> labels;
+
+  /// Milliseconds each step took (open, decode, ocr, bw, classify), when the native
+  /// side reports them (Windows). For the analysis log only.
+  final Map<String, int>? steps;
 }
 
 /// Reads text embedded in images.
@@ -180,7 +184,12 @@ class NativeOcrEngine implements OcrEngine {
     final r = await _channel.invokeMapMethod<String, Object?>(
             'analyzeImage', {'path': path, if (pages != null) 'pages': pages}) ??
         const {};
-    return ImageReading((r['text'] as String?) ?? '', parseNativeLabels((r['labels'] as List?) ?? const []));
+    final ms = r['ms'];
+    return ImageReading(
+      (r['text'] as String?) ?? '',
+      parseNativeLabels((r['labels'] as List?) ?? const []),
+      ms is Map ? {for (final e in ms.entries) '${e.key}': (e.value as num).toInt()} : null,
+    );
   }
 }
 

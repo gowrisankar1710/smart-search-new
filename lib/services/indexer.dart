@@ -198,6 +198,9 @@ class PdfProgress {
 /// A PDF this size or more counts as large.
 const kLargePdfBytes = 10 * 1024 * 1024;
 
+/// Pictures per line of step timings in the analysis log.
+const _stepLogEvery = 500;
+
 /// Picture (OCR) lanes at work. While PDFs are being analysed, pictures run alongside at
 /// normal priority on their usual [lanes] – PDFs have readers of their own, so taking
 /// lanes away from pictures only slowed them down. Once every PDF is read, pictures get
@@ -731,6 +734,7 @@ class Indexer {
     var workLeft = <String, double>{};
     var workLeftAt = -100000;
     var ocrLaneCount = 1;
+    var ocrLanesNow = 1; // picture lanes allowed right now (usual, or boosted once PDFs are done)
     var ocrBoostCount = 1; // picture lanes once PDFs are done (see [pictureLanes])
     // Sums over every type, worked out once per progress update (see [typeSnapshot]):
     // once per type, they made each update cost types² – 13 million steps with 3,600.
@@ -785,7 +789,7 @@ class Indexer {
       }
       final textLeft = workLeft[ext] ?? max(0.0, t.unitsLeft) * globalSecsPerUnit();
       final perOcr = t.ocrDone >= 2 ? t.ocrSecs / t.ocrDone : globalOcrSecs(ext);
-      final left = textLeft / lanesFor(ext) + max(0, t.ocrLeft) * perOcr / max(1, ocrLaneCount);
+      final left = textLeft / lanesFor(ext) + max(0, t.ocrLeft) * perOcr / max(1, ocrLanesNow);
       final spent = t.startMs < 0 ? 0 : nowMs - t.startMs;
       typeLeft[ext] = Duration(milliseconds: (left * 1000).round());
       return Duration(milliseconds: spent + (left * 1000).round());
@@ -1275,6 +1279,7 @@ class Indexer {
         }
         ocrLaneCount = max(1, ocrReaders ?? ocr.parallelism);
         ocrBoostCount = ocrBoostReaders ?? boostedPictureLanes(ocrLaneCount);
+        ocrLanesNow = ocrLaneCount;
         if (!readVideos)
           pending -= store.files.values.where((f) => f.needsVideo).length;
         await nextStep('counting');
@@ -1625,12 +1630,31 @@ class Indexer {
           for (final e in inFlight.keys) {
             if (isBackgroundPdf(e)) return true;
           }
-          // Scanned PDFs waiting for OCR are PDFs too (only with [kPdfOcr]).
-          for (var i = oi; i < ocrQ.length; i++) {
-            final f = ocrQ[i];
-            if (isBackgroundPdf(f.ext) && f.status == IndexStatus.pending) return true;
+          // Scanned PDFs waiting for OCR are PDFs too – only with [kPdfOcr]. Without it the
+          // picture queue holds no PDF: not scanned (19,000 pictures, checked before each
+          // one, made this a hundred million steps).
+          if (pdfOcr) {
+            for (var i = oi; i < ocrQ.length; i++) {
+              final f = ocrQ[i];
+              if (isBackgroundPdf(f.ext) && f.status == IndexStatus.pending) return true;
+            }
           }
           return false;
+        }
+
+        // Time per step of reading a picture, as the native side reports it (Windows):
+        // averages go to the analysis log every [_stepLogEvery] pictures.
+        final stepMs = <String, int>{};
+        var stepPictures = 0;
+        void addSteps(Map<String, int>? steps) {
+          if (steps == null) return;
+          steps.forEach((k, v) => stepMs[k] = (stepMs[k] ?? 0) + v);
+          if (++stepPictures < _stepLogEvery) return;
+          final avg = [for (final e in stepMs.entries) '${e.key} ${(e.value / stepPictures).toStringAsFixed(0)}'];
+          AnalysisLog.add('pictures: ms per picture over the last $stepPictures (per lane, '
+              '$ocrLanesNow lanes): ${avg.join(', ')}');
+          stepMs.clear();
+          stepPictures = 0;
         }
 
         Future<void> ocrLane() async {
@@ -1653,7 +1677,8 @@ class Indexer {
             final picture = !isBackgroundPdf(next.ext);
             if (next.status == IndexStatus.pending && picture) {
               final withPdfs = pdfsLeft();
-              if (imgOcrBusy >= pictureLanes(ocrLaneCount, ocrBoostCount, pdfsLeft: withPdfs)) {
+              ocrLanesNow = pictureLanes(ocrLaneCount, ocrBoostCount, pdfsLeft: withPdfs);
+              if (imgOcrBusy >= ocrLanesNow) {
                 // One of the extra lanes, while PDFs are still read: it joins when they're done.
                 await Future<void>.delayed(const Duration(milliseconds: 60));
                 continue;
@@ -1687,6 +1712,7 @@ class Indexer {
               flying(f.ext, 1);
               final pages = ocrPagesOf[f];
               final read = await ocr.analyzeImage(f.path, pages: pages).timeout(cap);
+              addSteps(read.steps);
               if (ocrClock.elapsedMilliseconds >= 10000) {
                 AnalysisLog.add('slow file: OCR of ${f.path} (${_mb(f.size)}'
                     '${pages == null ? '' : ', ${pages.length} pages'}) took ${(ocrClock.elapsedMilliseconds / 1000).toStringAsFixed(1)} s');

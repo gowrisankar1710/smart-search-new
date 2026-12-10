@@ -1,6 +1,7 @@
 #include "native_analysis.h"
 
 #include <sapi.h>
+#include <shcore.h>
 
 #include <flutter/encodable_value.h>
 #include <flutter/method_channel.h>
@@ -128,7 +129,10 @@ class ImagePool {
   }
 
   void Loop() {
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    // Normal priority, like the Dart readers next to them: below normal, pictures got
+    // only the CPU the PDF and document readers left over. Videos run lowest (see
+    // HandleVideo); two cores always stay free (pool and lane sizes).
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
     winrt::init_apartment(winrt::apartment_type::multi_threaded);
     for (;;) {
       std::function<void()> work;
@@ -227,9 +231,25 @@ wgi::SoftwareBitmap Decode(const wss::IRandomAccessStream& stream, uint32_t max_
   return Decode(wgi::BitmapDecoder::CreateAsync(stream).get(), max_side, min_side);
 }
 
+// Opened straight from the path (Win32 underneath). StorageFile goes through the
+// Storage broker – several async hops per file, paid again for each of thousands of
+// pictures. It stays as the fallback.
 wss::IRandomAccessStream OpenFile(const std::string& path) {
+  const std::wstring wide(winrt::to_hstring(path));
+  wss::IRandomAccessStream stream{nullptr};
+  if (SUCCEEDED(CreateRandomAccessStreamOnFile(
+          wide.c_str(), static_cast<DWORD>(wst::FileAccessMode::Read),
+          reinterpret_cast<const GUID&>(winrt::guid_of<wss::IRandomAccessStream>()), winrt::put_abi(stream))) &&
+      stream) {
+    return stream;
+  }
   auto file = wst::StorageFile::GetFileFromPathAsync(winrt::to_hstring(path)).get();
   return file.OpenAsync(wst::FileAccessMode::Read).get();
+}
+
+// Milliseconds since |since|, for the per-step timings sent back with each picture.
+int64_t MsSince(std::chrono::steady_clock::time_point since) {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - since).count();
 }
 
 // ------------------------------------------------------------------ OCR
@@ -524,12 +544,31 @@ wgi::SoftwareBitmap BlackAndWhite(const wgi::SoftwareBitmap& bitmap) {
 
 std::vector<std::string> SplitLines(const std::string& text);  // below
 
-// Pictures: the normal reading, then lines a black-and-white look adds. Only when the
-// first look found text – a photo without any is not read twice.
-std::string OcrPicture(const wgi::SoftwareBitmap& bitmap) {
+// The black-and-white look is for screenshots (the bold prices it was added for): from
+// this size up (longest side, before enlarging), and only when the first look read at
+// least a few letters or digits. Icons and UI pieces "read" as one shape ("X", "+",
+// "Q") – a second full OCR of them, enlarged 2.5x, found nothing more.
+constexpr uint32_t kBlackAndWhiteMinSide = 400;
+constexpr size_t kBlackAndWhiteMinChars = 4;
+
+bool WorthSecondLook(const std::string& text, uint32_t side) {
+  if (side > 0 && side < kBlackAndWhiteMinSide) return false;
+  size_t n = 0;
+  for (unsigned char c : text) {
+    if (std::isalnum(c) || c >= 0x80) n++;  // UTF-8 letters count too
+  }
+  return n >= kBlackAndWhiteMinChars;
+}
+
+// Pictures: the normal reading, then lines a black-and-white look adds – only when
+// [WorthSecondLook]: a photo without text, or an icon, is not read twice. [side]: the
+// picture's longest side as stored (0 = unknown: always worth it if text was read).
+// [bw_ms]: time the second look took, when given.
+std::string OcrPicture(const wgi::SoftwareBitmap& bitmap, uint32_t side = 0, int64_t* bw_ms = nullptr) {
   std::string text = Ocr(bitmap);
   auto engine = OcrEngineForThread();
-  if (text.empty() || !engine) return text;
+  if (text.empty() || !engine || !WorthSecondLook(text, side)) return text;
+  const auto started = std::chrono::steady_clock::now();
   try {
     const auto lines = SplitLines(text);
     std::set<std::string> seen(lines.begin(), lines.end());
@@ -542,6 +581,7 @@ std::string OcrPicture(const wgi::SoftwareBitmap& bitmap) {
     }
   } catch (...) {
   }
+  if (bw_ms) *bw_ms = MsSince(started);
   return text;
 }
 
@@ -792,6 +832,19 @@ EncodableValue AnalyzeImage(const std::string& path, const std::vector<uint32_t>
     out[EncodableValue("text")] = EncodableValue(OcrPdf(path, pages));
     return EncodableValue(out);
   }
+  // Time per step, sent back with the result: Dart writes averages to the analysis log.
+  int64_t open_ms = 0, decode_ms = 0, ocr_ms = 0, bw_ms = 0, classify_ms = 0;
+  auto t = std::chrono::steady_clock::now();
+  const auto timings = [&]() {
+    out[EncodableValue("ms")] = EncodableValue(EncodableMap{
+        {EncodableValue("open"), EncodableValue(open_ms)},
+        {EncodableValue("decode"), EncodableValue(decode_ms)},
+        {EncodableValue("ocr"), EncodableValue(ocr_ms)},
+        {EncodableValue("bw"), EncodableValue(bw_ms)},
+        {EncodableValue("classify"), EncodableValue(classify_ms)},
+    });
+    return EncodableValue(out);
+  };
   auto stream = OpenFile(path);
   // Opened and its header read once; the size decides how much work the picture gets.
   wgi::BitmapDecoder decoder{nullptr};
@@ -800,21 +853,31 @@ EncodableValue AnalyzeImage(const std::string& path, const std::vector<uint32_t>
   } catch (...) {
     return EncodableValue(out);
   }
+  open_ms = MsSince(t);
   const uint32_t side = (std::max)(decoder.PixelWidth(), decoder.PixelHeight());
   // Icons and bullets: only shape guesses and false labels come out of them.
-  if (side > 0 && side < kMinPictureSide) return EncodableValue(out);
+  if (side > 0 && side < kMinPictureSide) return timings();
   try {
-    out[EncodableValue("text")] = EncodableValue(OcrPicture(Decode(decoder, OcrMaxSide(), kOcrMinSide)));
+    t = std::chrono::steady_clock::now();
+    const auto bitmap = Decode(decoder, OcrMaxSide(), kOcrMinSide);
+    decode_ms += MsSince(t);
+    t = std::chrono::steady_clock::now();
+    out[EncodableValue("text")] = EncodableValue(OcrPicture(bitmap, side, &bw_ms));
+    ocr_ms = MsSince(t) - bw_ms;
   } catch (...) {
   }
   try {
+    t = std::chrono::steady_clock::now();
     // ("small" is a macro in the Windows headers.)
     const Pixels preview = ReadPixels(Decode(decoder, 448));
+    decode_ms += MsSince(t);
+    t = std::chrono::steady_clock::now();
     out[EncodableValue("labels")] = EncodableValue(
         TopClasses(Classifier::Instance().Classify(preview, side >= kMinCentreCropSide), 20));
+    classify_ms = MsSince(t);
   } catch (...) {
   }
-  return EncodableValue(out);
+  return timings();
 }
 
 // ------------------------------------------------------------------ video frames
