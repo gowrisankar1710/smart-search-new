@@ -589,7 +589,8 @@ class Indexer {
     // Background runs save often, so quitting mid-way never means reading files again.
     var unsaved = false;
     final saveTimer = deadline == null
-        ? Timer.periodic(const Duration(minutes: 5), (_) {
+        // Every minute: a crash or a forced close loses at most a minute of reading.
+        ? Timer.periodic(const Duration(minutes: 1), (_) {
             if (!unsaved) return;
             unsaved = false;
             store.save();

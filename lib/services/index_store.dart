@@ -26,6 +26,10 @@ class IndexStore {
   int contentVersion = 0;
   DateTime? lastRun;
 
+  /// A full analysis ([AppController.analyse]) was started and hasn't finished: the app
+  /// was closed, restarted or crashed during it. The next start resumes it.
+  bool analysing = false;
+
   /// How long the last time-boxed indexing pass took, and when it ran.
   Duration? lastIndexTime;
   DateTime? lastIndexAt;
@@ -90,6 +94,7 @@ class IndexStore {
     speechVideos = data['sv'] as bool? ?? false;
     ocrVersion = data['ocr'] as int? ?? 0;
     contentVersion = data['cv'] as int? ?? 0;
+    analysing = data['an'] as bool? ?? false;
     final last = data['last'] as int?;
     lastRun = last == null ? null : DateTime.fromMillisecondsSinceEpoch(last);
     final t = (data['timing'] as Map?)?.cast<String, dynamic>() ?? const {};
@@ -121,6 +126,7 @@ class IndexStore {
         'sv': speechVideos,
         'ocr': ocrVersion,
         'cv': contentVersion,
+        'an': analysing,
         'last': lastRun?.millisecondsSinceEpoch,
         'timing': {
           if (lastIndexTime != null) 'index': lastIndexTime!.inMilliseconds,

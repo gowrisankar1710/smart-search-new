@@ -29,6 +29,17 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
   AppController get c => widget.controller;
 
   @override
+  void initState() {
+    super.initState();
+    // Closed or restarted during the first analysis: it resumes straight away, from where
+    // it stopped – files read before are kept, only the rest is read.
+    if (c.resumeAnalysis) {
+      _watchTypes();
+      _analysing = true;
+    }
+  }
+
+  @override
   void dispose() {
     _typeReady?.cancel();
     super.dispose();

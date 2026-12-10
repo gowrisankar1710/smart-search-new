@@ -9,6 +9,7 @@ import 'package:path/path.dart' as p;
 import 'core/constants.dart';
 import 'core/file_types.dart';
 import 'core/indexed_file.dart';
+import 'services/analysis_log.dart';
 import 'services/index_store.dart';
 import 'services/build_reset.dart';
 import 'services/file_scan.dart';
@@ -129,6 +130,13 @@ class AppController extends ChangeNotifier {
 
   /// The run in progress only reads files already found (started by [startBackground]).
   bool _readingOnly = false;
+
+  /// The app is quitting: a run stopped now is unfinished, not done (see [analyse]).
+  bool _quitting = false;
+
+  /// The app was closed during the first analysis, before Search opened: the start
+  /// screen goes straight back to it, without waiting for a click.
+  bool get resumeAnalysis => store.analysing;
   bool _preempting = false;
 
   bool get _scanDue =>
@@ -181,14 +189,24 @@ class AppController extends ChangeNotifier {
     contentLoading = null;
     revision++;
     notifyListeners();
-    if (!needsOnboarding) {
-      _rewatch();
-      startBackground();
-      unawaited(askSystemPermissions()); // speech, if it could never be asked before
-    }
-    // The first full re-scan after start waits a minute (see kFirstRescanDelay).
+    // The first full re-scan after start waits a minute (see kFirstRescanDelay). Set
+    // before reading resumes below: left at its initial value, the re-scan counted as
+    // due, so [startBackground] stood back and nothing was read for that minute.
     final every = watcher.active ? kWatchedRescanInterval : kAutoScanInterval;
     _lastAutoScan = DateTime.now().subtract(every).add(kFirstRescanDelay);
+    if (!needsOnboarding) {
+      _rewatch();
+      if (store.analysing) {
+        // Closed or restarted during a full analysis: it goes on from where it stopped,
+        // at full speed. Files already read are unchanged on disk, so they're kept;
+        // only the rest is read. (Still on the start screen: see [resumeAnalysis].)
+        AnalysisLog.add('analysis: resuming after a restart');
+        unawaited(analyse(onProgress: (_) {}));
+      } else {
+        startBackground(); // whatever is left: pictures, videos, files added since
+      }
+      unawaited(askSystemPermissions()); // speech, if it could never be asked before
+    }
     _autoScanTimer ??=
         Timer.periodic(const Duration(seconds: 3), (_) => _autoScan());
     _startTypeCounts();
@@ -379,6 +397,7 @@ class AppController extends ChangeNotifier {
   /// and the index is saved only if something changed since the last save – usually
   /// nothing has (runs save every minute), so the app is gone right away.
   Future<void> prepareToQuit() async {
+    _quitting = true;
     try {
       await _window.invokeMethod<void>('hide');
     } catch (_) {}
@@ -610,6 +629,9 @@ class AppController extends ChangeNotifier {
       {required void Function(IndexProgress) onProgress,
       List<ScanRoot>? only}) async {
     await indexer.cancel();
+    // Remembered, so closing or restarting the app (or a crash) resumes this analysis.
+    store.analysing = true;
+    unawaited(store.save());
     backgroundProgress = null;
     _rewatch(); // the user has started: files added while this runs join it
     // Each file type that finishes from here on is announced (see [typeReady]).
@@ -642,6 +664,8 @@ class AppController extends ChangeNotifier {
     } finally {
       _analysing = false;
     }
+    // Stopped because the app is quitting: not finished – the next start resumes it.
+    if (!_quitting) store.analysing = false;
     backgroundProgress = null;
     unawaited(_countTypes());
     if (only == null && summary.scanComplete) {
