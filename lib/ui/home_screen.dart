@@ -821,7 +821,7 @@ class _TypeMark extends StatelessWidget {
 
   /// Share of this type's files analysed, 0–99 until every file is (100 is the ✓).
   static int percentOf(TypeCount t) =>
-      t.total == 0 ? 0 : ((t.total - t.left) * 100 ~/ t.total).clamp(0, 99);
+      (t.fraction * 100).floor().clamp(0, 99);
 
   @override
   Widget build(BuildContext context) {

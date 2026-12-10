@@ -53,6 +53,21 @@ class TypeCount {
   int total = 0;
   int left = 0;
 
+  /// Files of this type known by name only – never analysed: videos over 50 MB,
+  /// pictures over 30 MB, files nothing can be read from. Part of [total], never of the
+  /// progress: counted as done, 8 big videos of 70 showed ".mp4 12 %" before any video
+  /// had been touched.
+  int byName = 0;
+
+  /// Files this type's progress is about: those with something inside to analyse.
+  int get toRead => total - byName;
+
+  /// Share analysed, 0–1 (1 when there is nothing to analyse).
+  double get fraction => toRead <= 0 ? 1 : ((toRead - left) / toRead).clamp(0.0, 1.0);
+
+  /// Some files analysed, others still waiting.
+  bool get started => left > 0 && left < toRead;
+
   /// Fully analysed: every file of this type is searchable (see [AppController.fileTypes]).
   bool ready = false;
   FileKind get kind => kindForExt(ext);
@@ -752,7 +767,11 @@ class AppController extends ChangeNotifier {
           final f = files[i++];
           final t = by[f.ext] ??= TypeCount(f.ext);
           t.total++;
-          if (f.isPending) t.left++;
+          if (f.isPending) {
+            t.left++;
+          } else if (f.status == IndexStatus.nameOnly) {
+            t.byName++;
+          }
           if ((i & 511) == 0 && slice.elapsedMicroseconds > 3000) break;
         }
         if (i < files.length) await Future<void>.delayed(Duration.zero);
@@ -762,7 +781,7 @@ class AppController extends ChangeNotifier {
         t.ready = _everReady.contains(t.ext);
       }
       // ✓ done, then in progress (some files read), then not started yet.
-      int stage(TypeCount t) => t.ready ? 0 : (t.left < t.total ? 1 : 2);
+      int stage(TypeCount t) => t.ready ? 0 : (t.started ? 1 : 2);
       final out = by.values.toList()
         ..sort((a, b) {
           final s = stage(a) - stage(b);
@@ -786,7 +805,9 @@ class AppController extends ChangeNotifier {
     if (a.length != b.length) return false;
     for (var i = 0; i < a.length; i++) {
       final x = a[i], y = b[i];
-      if (x.ext != y.ext || x.total != y.total || x.left != y.left || x.ready != y.ready) return false;
+      if (x.ext != y.ext || x.total != y.total || x.left != y.left || x.byName != y.byName || x.ready != y.ready) {
+        return false;
+      }
     }
     return true;
   }
