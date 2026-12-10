@@ -198,31 +198,20 @@ class PdfProgress {
 /// A PDF this size or more counts as large.
 const kLargePdfBytes = 10 * 1024 * 1024;
 
-/// How much PDF work is left while pictures are read alongside.
-enum PdfBacklog {
-  /// More PDFs left (queued or being read) than there are PDF readers.
-  queued,
+/// Picture (OCR) lanes at work. While PDFs are being analysed, pictures run alongside at
+/// normal priority on their usual [lanes] – PDFs have readers of their own, so taking
+/// lanes away from pictures only slowed them down. Once every PDF is read, pictures get
+/// the highest priority: [boosted] lanes.
+int pictureLanes(int lanes, int boosted, {required bool pdfsLeft}) =>
+    pdfsLeft ? max(1, lanes) : max(max(1, lanes), boosted);
 
-  /// Only the last few, one per PDF reader at most.
-  reading,
-
-  /// Every PDF is read.
-  none,
-}
-
-/// OCR lanes that may read pictures (.png first) at once, of [lanes], while PDFs are
-/// read alongside. PDFs have the highest priority, so pictures get a smaller share – but
-/// never none, so they keep moving:
-///  • PDFs queued: a third of the lanes (at least one) – most of the CPU stays with PDFs;
-///  • only the last PDFs being read: all lanes but one – they are almost done;
-///  • no PDFs left: every lane.
-int imageOcrShare(int lanes, PdfBacklog backlog) {
-  final n = max(1, lanes);
-  return switch (backlog) {
-    PdfBacklog.queued => max(1, n ~/ 3),
-    PdfBacklog.reading => max(1, n - 1),
-    PdfBacklog.none => n,
-  };
+/// Picture lanes once PDFs are done: two more than usual, leaving two cores free.
+/// Measured on 8 cores (600 PNGs): 4 lanes 11.0 s, 6 lanes 10.4 s, 8 lanes 11.5 s.
+/// Only for the OS engines (macOS / Windows) – their native side runs that many.
+int boostedPictureLanes(int lanes, {int? cores}) {
+  if (!(Platform.isMacOS || Platform.isWindows)) return lanes;
+  final c = cores ?? Platform.numberOfProcessors;
+  return max(lanes, min(lanes + 2, c - 2));
 }
 
 class IndexProgress {
@@ -575,6 +564,7 @@ class Indexer {
     bool quick = false,
     int? maxWorkers,
     int? ocrReaders,
+    int? ocrBoostReaders,
   }) async {
     if (_running) throw StateError('Indexer already running');
     _running = true;
@@ -741,6 +731,7 @@ class Indexer {
     var workLeft = <String, double>{};
     var workLeftAt = -100000;
     var ocrLaneCount = 1;
+    var ocrBoostCount = 1; // picture lanes once PDFs are done (see [pictureLanes])
     // Sums over every type, worked out once per progress update (see [typeSnapshot]):
     // once per type, they made each update cost types² – 13 million steps with 3,600.
     double? secsPerUnitNow;
@@ -1283,6 +1274,7 @@ class Indexer {
           statsOf(f.ext).ocrLeft++;
         }
         ocrLaneCount = max(1, ocrReaders ?? ocr.parallelism);
+        ocrBoostCount = ocrBoostReaders ?? boostedPictureLanes(ocrLaneCount);
         if (!readVideos)
           pending -= store.files.values.where((f) => f.needsVideo).length;
         await nextStep('counting');
@@ -1620,30 +1612,25 @@ class Indexer {
           }
         }
 
-        // ---- PDFs first, pictures alongside: how many OCR lanes may read pictures.
-        // PDFs and pictures run at the same time, but while PDFs are left the pictures get
-        // a smaller share of the OCR lanes – never none – so PDFs keep most of the CPU
-        // (see [imageOcrShare]). The moment the last PDF is read, pictures get every lane.
+        // ---- pictures alongside PDFs, then the highest priority ----
+        // While PDFs are being analysed, pictures run at the same time on their usual
+        // lanes (normal priority). Once every PDF is read, they get the highest priority:
+        // more lanes (see [pictureLanes]). Re-checked before every picture, so the share
+        // follows what is left. The order of types is unchanged: the 10 priority types,
+        // then .png, then the rest; videos last of all.
         var imgOcrBusy = 0; // OCR lanes reading a picture (not a PDF's pages) now
         var pdfsDoneLogged = false;
-        PdfBacklog pdfBacklog() {
-          // PDFs not yet finished: queued plus being read. A reader can take many PDFs in
-          // one batch, so an empty queue alone doesn't mean they are nearly done.
-          var left = 0;
-          for (final e in inFlight.entries) {
-            if (isBackgroundPdf(e.key)) left += e.value;
+        bool pdfsLeft() {
+          if (headType(pdfQ, pi) != null) return true;
+          for (final e in inFlight.keys) {
+            if (isBackgroundPdf(e)) return true;
           }
-          for (var i = pi; i < pdfQ.length && left <= pdfLaneCount; i++) {
-            if (pdfQ[i].status == IndexStatus.pending) left++;
-          }
-          if (left > max(1, pdfLaneCount)) return PdfBacklog.queued;
-          if (left > 0) return PdfBacklog.reading;
           // Scanned PDFs waiting for OCR are PDFs too (only with [kPdfOcr]).
           for (var i = oi; i < ocrQ.length; i++) {
             final f = ocrQ[i];
-            if (isBackgroundPdf(f.ext) && f.status == IndexStatus.pending) return PdfBacklog.reading;
+            if (isBackgroundPdf(f.ext) && f.status == IndexStatus.pending) return true;
           }
-          return PdfBacklog.none;
+          return false;
         }
 
         Future<void> ocrLane() async {
@@ -1665,17 +1652,16 @@ class Indexer {
             }
             final picture = !isBackgroundPdf(next.ext);
             if (next.status == IndexStatus.pending && picture) {
-              final backlog = pdfBacklog();
-              if (imgOcrBusy >= imageOcrShare(ocrLaneCount, backlog)) {
-                // PDFs have priority: this lane waits while the pictures' share is in use.
-                // The other lanes keep reading pictures – they never all stop.
+              final withPdfs = pdfsLeft();
+              if (imgOcrBusy >= pictureLanes(ocrLaneCount, ocrBoostCount, pdfsLeft: withPdfs)) {
+                // One of the extra lanes, while PDFs are still read: it joins when they're done.
                 await Future<void>.delayed(const Duration(milliseconds: 60));
                 continue;
               }
-              if (backlog == PdfBacklog.none && !pdfsDoneLogged && pdfQ.isNotEmpty) {
+              if (!withPdfs && !pdfsDoneLogged && pdfQ.isNotEmpty && ocrBoostCount > ocrLaneCount) {
                 pdfsDoneLogged = true;
                 AnalysisLog.add('PDFs done after ${(analysisClock.elapsedMilliseconds / 1000).toStringAsFixed(1)} s: '
-                    'pictures now get all $ocrLaneCount OCR lanes');
+                    'pictures now on $ocrBoostCount lanes (was $ocrLaneCount)');
               }
             }
             final f = ocrQ[oi++];
@@ -1806,8 +1792,23 @@ class Indexer {
           }
         }
 
+        // Videos have the lowest priority: one takes minutes, so none starts while any
+        // other file is queued or being read.
+        bool othersLeft() {
+          if (inFlight.isNotEmpty) return true;
+          if (headType(textQ, qi) != null || headType(pdfQ, pi) != null) return true;
+          for (var i = oi; i < ocrQ.length; i++) {
+            if (ocrQ[i].status == IndexStatus.pending) return true;
+          }
+          return false;
+        }
+
         videoLoop = () async {
           while (!timeUp()) {
+            if (vi < videoQ.length && othersLeft()) {
+              await Future<void>.delayed(const Duration(milliseconds: 250));
+              continue;
+            }
             if (vi >= videoQ.length) {
               if (!keepWaiting()) return;
               await Future<void>.delayed(const Duration(milliseconds: 250));
@@ -1882,7 +1883,7 @@ class Indexer {
           if (videoQ.isNotEmpty) videoLane(),
           if (images &&
               (ocrQ.isNotEmpty || (pdfOcr && pdfQ.isNotEmpty)))
-            for (var i = 0; i < (ocrReaders ?? ocr.parallelism); i++)
+            for (var i = 0; i < max(ocrLaneCount, ocrBoostCount); i++)
               ocrLaneCounted(),
         ];
 
@@ -1925,7 +1926,7 @@ class Indexer {
               }
               ocrQ.add(f);
               if (ocrLanes == 0) {
-                for (var i = 0; i < (ocrReaders ?? ocr.parallelism); i++) {
+                for (var i = 0; i < max(ocrLaneCount, ocrBoostCount); i++) {
                   lanes.add(ocrLaneCounted());
                 }
               }

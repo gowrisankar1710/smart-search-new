@@ -89,8 +89,11 @@ void RunInBackground(std::function<void()> work) {
 // thread) instead of building one per picture. Sized to the CPU, like the Dart side.
 class ImagePool {
  public:
+  // Room for the extra picture lanes Dart opens once PDFs are done (boostedPictureLanes
+  // in indexer.dart: two more, leaving two cores free). Until then Dart sends only
+  // Size() at a time, so the extra threads wait.
   static ImagePool& Instance() {
-    static ImagePool* pool = new ImagePool(Size());  // never destroyed: threads run until exit
+    static ImagePool* pool = new ImagePool(BoostedSize());  // never destroyed: threads run until exit
     return *pool;
   }
 
@@ -104,6 +107,12 @@ class ImagePool {
   }
 
   static unsigned Size() { return (std::max)(2u, (std::min)(4u, std::thread::hardware_concurrency() / 2)); }
+
+  static unsigned BoostedSize() {
+    const unsigned cores = std::thread::hardware_concurrency();
+    const unsigned free_cap = cores > 2 ? cores - 2 : 1;
+    return (std::max)(Size(), (std::min)(Size() + 2, free_cap));
+  }
 
   void Post(std::function<void()> work) {
     {
@@ -1169,6 +1178,8 @@ void HandleVideo(const flutter::MethodCall<EncodableValue>& call, std::unique_pt
   g_video_cancelled = false;
   auto r = Share(std::move(result));
   RunInBackground([r, p = *path, budget]() {
+    // Videos have the lowest priority: they never slow other files down.
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
     std::lock_guard<std::mutex> lock(g_video_mutex);
     EncodableList segments;
     try {

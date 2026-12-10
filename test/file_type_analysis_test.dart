@@ -11,6 +11,7 @@ import 'package:smart_file_search/services/indexer.dart';
 import 'package:smart_file_search/services/locations.dart';
 import 'package:smart_file_search/services/ocr_service.dart';
 import 'package:smart_file_search/services/search_engine.dart';
+import 'package:smart_file_search/services/video_service.dart';
 
 /// Records the order in which file contents were read.
 class _RecordingEngine extends SearchEngine {
@@ -38,11 +39,29 @@ class _FakeOcrEngine implements OcrEngine {
   Future<ImageReading> analyzeImage(String path, {List<int>? pages}) async => const ImageReading('receipt total 42', []);
 }
 
+/// Records when each video started, against how many files were read by then.
+class _OrderVideo implements VideoAnalyzer {
+  _OrderVideo(this.readSoFar);
+  final int Function() readSoFar;
+  final startedAfter = <int>[];
+  @override
+  String get name => 'order';
+  @override
+  Future<bool> readsMedia() async => true;
+  @override
+  void cancel() {}
+  @override
+  Future<List<VideoSegment>> analyze(String path, {void Function(double fraction)? onProgress}) async {
+    startedAfter.add(readSoFar());
+    return const [VideoSegment(1, 'clip')];
+  }
+}
+
 /// Three OCR lanes; records how many pictures are read at once, and when.
 class _ConcurrencyOcrEngine implements OcrEngine {
   _ConcurrencyOcrEngine(this.pdfsRead);
   final int Function() pdfsRead;
-  var now = 0, maxEarly = 0, maxWhilePdfs = 0, maxAfterPdfs = 0, readWhilePdfs = 0, read = 0;
+  var now = 0, maxWhilePdfs = 0, maxAfterPdfs = 0, readWhilePdfs = 0, read = 0;
   @override
   String get name => 'Test OCR';
   @override
@@ -57,7 +76,6 @@ class _ConcurrencyOcrEngine implements OcrEngine {
   Future<ImageReading> analyzeImage(String path, {List<int>? pages}) async {
     now++;
     final pdfs = pdfsRead();
-    if (pdfs < 20 && now > maxEarly) maxEarly = now; // plenty of PDFs still queued
     if (pdfs < 30) {
       readWhilePdfs++;
       if (now > maxWhilePdfs) maxWhilePdfs = now;
@@ -72,13 +90,17 @@ class _ConcurrencyOcrEngine implements OcrEngine {
 }
 
 void main() {
-  test('pictures get a third of the OCR lanes while PDFs are left, every lane after', () {
-    expect(imageOcrShare(3, PdfBacklog.queued), 1);
-    expect(imageOcrShare(4, PdfBacklog.queued), 1);
-    expect(imageOcrShare(6, PdfBacklog.queued), 2);
-    expect(imageOcrShare(4, PdfBacklog.reading), 3);
-    expect(imageOcrShare(4, PdfBacklog.none), 4);
-    expect(imageOcrShare(1, PdfBacklog.queued), 1, reason: 'never none: pictures keep moving');
+  test('pictures: usual lanes alongside PDFs, more once PDFs are done', () {
+    expect(pictureLanes(4, 6, pdfsLeft: true), 4, reason: 'normal priority: never fewer than usual');
+    expect(pictureLanes(4, 6, pdfsLeft: false), 6);
+    expect(pictureLanes(3, 3, pdfsLeft: false), 3);
+    expect(pictureLanes(0, 0, pdfsLeft: true), 1);
+    if (Platform.isMacOS || Platform.isWindows) {
+      expect(boostedPictureLanes(4, cores: 8), 6);
+      expect(boostedPictureLanes(4, cores: 16), 6);
+      expect(boostedPictureLanes(2, cores: 4), 2, reason: 'two cores stay free');
+      expect(boostedPictureLanes(3, cores: 6), 4);
+    }
   });
 
   test('types are ordered: everyday documents first, the quickest type first within a tier', () {
@@ -329,7 +351,7 @@ void main() {
     }
   });
 
-  test('PDFs first, PNGs alongside: never paused, every one read, all lanes once PDFs are done', () async {
+  test('PNGs alongside PDFs on their usual lanes, more lanes once PDFs are done, none skipped', () async {
     final dir = await Directory.systemTemp.createTemp('pdfpng');
     addTearDown(() => dir.delete(recursive: true));
     for (var i = 0; i < 30; i++) {
@@ -352,15 +374,41 @@ void main() {
       onProgress: (_) {},
       videos: false,
       maxWorkers: 4,
+      ocrBoostReaders: 5,
     );
     expect(engine.read.where((e) => e == 'pdf').length, 30);
     expect(ocr.read, 40, reason: 'no PNG skipped');
     expect(engine.read.where((e) => e == 'png').length, 40);
-    // PNGs ran alongside the PDFs: one lane while PDFs were queued, two while the last
-    // were read, then every lane.
+    // PNGs ran alongside the PDFs on all 3 usual lanes – not cut back – then on 5.
     expect(ocr.readWhilePdfs, greaterThan(0), reason: 'PNGs never wait for PDFs');
-    expect(ocr.maxEarly, 1);
-    expect(ocr.maxWhilePdfs, lessThanOrEqualTo(2));
-    expect(ocr.maxAfterPdfs, 3);
+    expect(ocr.maxWhilePdfs, 3);
+    expect(ocr.maxAfterPdfs, 5);
+  });
+
+  test('videos go last: none starts while any other file is queued or being read', () async {
+    final dir = await Directory.systemTemp.createTemp('vidlast');
+    addTearDown(() => dir.delete(recursive: true));
+    for (var i = 0; i < 5; i++) {
+      final doc = PdfDocument();
+      doc.pages.add().graphics.drawString('Report $i', PdfStandardFont(PdfFontFamily.helvetica, 12));
+      File('${dir.path}/report_$i.pdf').writeAsBytesSync(await doc.save());
+      doc.dispose();
+    }
+    for (var i = 0; i < 20; i++) {
+      File('${dir.path}/note_$i.txt').writeAsStringSync('meeting notes $i');
+      File('${dir.path}/shot_$i.png').writeAsBytesSync(List.filled(2000 + i, 7));
+    }
+    for (var i = 0; i < 2; i++) {
+      File('${dir.path}/clip_$i.mp4').writeAsBytesSync(List.filled(1000, 1));
+    }
+    final engine = _RecordingEngine();
+    final video = _OrderVideo(() => engine.read.where((e) => e != 'mp4').length);
+    await Indexer(IndexStore(), engine, _ConcurrencyOcrEngine(() => 0), video: video).run(
+      roots: [ScanRoot(dir.path, 'Test')],
+      skipPaths: const [],
+      onProgress: (_) {},
+      maxWorkers: 4,
+    );
+    expect(video.startedAfter, [45, 45], reason: 'every PDF, text file and PNG first');
   });
 }
