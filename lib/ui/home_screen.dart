@@ -13,6 +13,7 @@ import '../services/search_engine.dart';
 import 'detail_panel.dart';
 import 'category_status.dart';
 import 'format.dart';
+import 'motion.dart';
 import 'result_tile.dart';
 import 'settings_sheet.dart';
 import 'theme.dart';
@@ -163,6 +164,12 @@ class _HomeScreenState extends State<HomeScreen> {
   int _gen = 0; // bumps on every new query; older runs see it and stop
   bool _searching = false;
 
+  // The first results of a new search come in one after another ([Entrance]); a quiet
+  // refresh of the same search, or scrolling, shows them at once.
+  int _queryGen = 0; // bumps on searches the user started, not on quiet refreshes
+  int _shownGen = -1;
+  DateTime _shownAt = DateTime(0);
+
   /// [quiet]: a refresh for files read meanwhile, not something the user typed – the
   /// list on screen stays as it is (no spinner, no half-finished list) and is replaced
   /// only if the finished search found something different.
@@ -171,12 +178,17 @@ class _HomeScreenState extends State<HomeScreen> {
     void show(SearchResult r) {
       if (!mounted || gen != _gen) return;
       setState(() {
+        if (!quiet && _shownGen != gen && r.hits.isNotEmpty) {
+          _shownGen = gen;
+          _shownAt = DateTime.now();
+        }
         _result = r;
         if (_selected != null && !r.hits.any((h) => h.file.path == _selected)) _selected = null;
       });
     }
 
     if (!quiet) {
+      _queryGen++;
       setState(() => _searching = true);
       if (_active.isNotEmpty) c.searchBegan();
     }
@@ -352,36 +364,48 @@ class _HomeScreenState extends State<HomeScreen> {
             ],
             if (hasQuery) _ResultSummary(result: _result, query: _active, nameKeywords: _nameKeywords, searching: _searching),
             Expanded(
-              child: !hasQuery
-                  ? SingleChildScrollView(
-                      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-                        _RecentSearches(recent: c.recent, onUse: _useRecent),
-                        // Never an empty page: while the file types are being counted
-                        // (just after the scan) say so; with no recent searches, what to do.
-                        _StartHint(recent: c.recent, preparing: c.fileTypes().isEmpty),
-                      ]),
-                    )
-                  : _result.hits.isEmpty
-                      ? (_searching
-                          ? const Center(child: SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2)))
-                          : _NoResults(query: _active, pending: c.showReading ? stats.pending : 0))
-                      : ListView.builder(
-                          padding: const EdgeInsets.fromLTRB(24, 2, 24, 24),
-                          itemCount: _result.hits.length,
-                          itemBuilder: (_, i) {
-                            final h = _result.hits[i];
-                            return ResultTile(
-                              key: ValueKey(h.file.path),
-                              hit: h,
-                              selected: h.file.path == _selected,
-                              // Selecting shows the details; only the Open button opens.
-                              onSelect: () {
-                                _rememberQuery();
-                                setState(() => _selected = h.file.path);
-                              },
-                            );
-                          },
-                        ),
+              // Each state of the page cross-fades into the next.
+              child: StateFade(
+                child: !hasQuery
+                    ? SingleChildScrollView(
+                        key: const ValueKey('start'),
+                        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                          _RecentSearches(recent: c.recent, onUse: _useRecent),
+                          // Never an empty page: while the file types are being counted
+                          // (just after the scan) say so; with no recent searches, what to do.
+                          _StartHint(recent: c.recent, preparing: c.fileTypes().isEmpty),
+                        ]),
+                      )
+                    : _result.hits.isEmpty
+                        ? (_searching
+                            ? const SkeletonResults(key: ValueKey('loading'))
+                            : KeyedSubtree(
+                                key: const ValueKey('none'),
+                                child: _NoResults(query: _active, pending: c.showReading ? stats.pending : 0)))
+                        : ListView.builder(
+                            key: const ValueKey('results'),
+                            padding: const EdgeInsets.fromLTRB(24, 2, 24, 24),
+                            itemCount: _result.hits.length,
+                            itemBuilder: (_, i) {
+                              final h = _result.hits[i];
+                              return Entrance(
+                                key: ValueKey((_queryGen, h.file.path)),
+                                index: i,
+                                // Only the first screenful, just after the results arrived.
+                                play: i < 10 && DateTime.now().difference(_shownAt).inMilliseconds < 400,
+                                child: ResultTile(
+                                  hit: h,
+                                  selected: h.file.path == _selected,
+                                  // Selecting shows the details; only the Open button opens.
+                                  onSelect: () {
+                                    _rememberQuery();
+                                    setState(() => _selected = h.file.path);
+                                  },
+                                ),
+                              );
+                            },
+                          ),
+              ),
             ),
           ]),
         ),
@@ -1096,7 +1120,7 @@ class _StartHint extends StatelessWidget {
           padding: const EdgeInsets.fromLTRB(24, 56, 24, 0),
           child: Column(children: [
             if (preparing)
-              SizedBox(width: 26, height: 26, child: CircularProgressIndicator(strokeWidth: 2.4, color: cs.primary))
+              Pulse(child: Icon(Icons.manage_search_rounded, size: 40, color: cs.primary.withValues(alpha: 0.7)))
             else
               Icon(Icons.manage_search_rounded, size: 40, color: cs.primary.withValues(alpha: 0.7)),
             const SizedBox(height: 14),
