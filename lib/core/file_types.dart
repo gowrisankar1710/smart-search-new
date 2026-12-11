@@ -12,12 +12,18 @@ const textExtensions = <String>{
   'properties', 'env', 'eml',
 };
 
-const ocrExtensions = <String>{'png', 'jpg', 'jpeg', 'webp', 'bmp', 'heic', 'heif', 'tif', 'tiff'};
+/// Pictures read for text and objects (macOS: Apple Vision, Windows: Windows OCR and the
+/// bundled classifier). A GIF is read from its first frame. Windows decodes HEIC, WEBP
+/// and AVIF only with Microsoft's free image extensions installed; without them the
+/// name stays searchable.
+const ocrExtensions = <String>{
+  'png', 'jpg', 'jpeg', 'jpe', 'jfif', 'webp', 'bmp', 'gif', 'heic', 'heif', 'avif', 'tif', 'tiff',
+};
 
 const _documentExt = {'doc', 'docx', 'docm', 'dotx', 'odt', 'rtf', 'pages'};
 const _sheetExt = {'xls', 'xlsx', 'xlsm', 'ods', 'csv', 'tsv', 'numbers'};
 const _slideExt = {'ppt', 'pptx', 'odp', 'key'};
-const _imageExt = {...ocrExtensions, 'gif', 'svg', 'raw', 'cr2', 'nef', 'ico'};
+const _imageExt = {...ocrExtensions, 'svg', 'raw', 'cr2', 'nef', 'ico'};
 const _videoExt = {'mp4', 'mov', 'mkv', 'avi', 'wmv', 'm4v', 'webm', '3gp'};
 const _audioExt = {'mp3', 'wav', 'm4a', 'aac', 'flac', 'ogg', 'wma', 'opus'};
 const _archiveExt = {'zip', 'rar', '7z', 'tar', 'gz', 'tgz', 'bz2', 'xz', 'iso', 'dmg', 'apk', 'ipa'};
@@ -47,7 +53,7 @@ FileKind kindForExt(String ext) {
 /// Formats that never contain searchable text (media, archives, fonts, compiled code…).
 const _binaryExt = <String>{
   ..._videoExt, ..._audioExt, ..._archiveExt,
-  'gif', 'raw', 'cr2', 'nef', 'ico', 'icns', 'psd', 'ai', 'sketch', 'fig', 'ithmb',
+  'raw', 'cr2', 'nef', 'ico', 'icns', 'psd', 'ai', 'sketch', 'fig', 'ithmb',
   'ttf', 'otf', 'woff', 'woff2', 'eot',
   'jar', 'class', 'dex', 'so', 'dylib', 'a', 'o', 'obj', 'lib', 'dll', 'exe', 'bin', 'dat',
   'wasm', 'pyc', 'db', 'sqlite', 'sqlite3', 'realm', 'xcuserstate', 'car', 'nib', 'mlmodel',

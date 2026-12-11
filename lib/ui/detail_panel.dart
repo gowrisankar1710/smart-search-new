@@ -14,7 +14,7 @@ import 'result_tile.dart';
 import 'theme.dart';
 import 'video_player_view.dart';
 
-const _previewable = {'png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp'};
+const _previewable = {'png', 'jpg', 'jpeg', 'jpe', 'jfif', 'gif', 'webp', 'bmp'};
 
 /// Right-hand panel: preview + details of the selected result, or index overview.
 class DetailPanel extends StatelessWidget {

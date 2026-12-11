@@ -178,7 +178,7 @@ class _OpenButton extends StatelessWidget {
   }
 }
 
-const _previewable = {'png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp'};
+const _previewable = {'png', 'jpg', 'jpeg', 'jpe', 'jfif', 'gif', 'webp', 'bmp'};
 
 /// Real thumbnail for images, a tinted type icon for everything else.
 class _Thumb extends StatelessWidget {
