@@ -47,7 +47,8 @@ abstract class OcrEngine {
 /// in shopping screenshots were missed).
 /// v6 (Windows v9): objects – Windows maps the model's classes onto jewellery, watches,
 /// shoes, bags, glasses, furniture…; macOS adds a face-and-neck close-up (worn jewellery).
-final int kOcrVersion = Platform.isWindows ? 9 : 6;
+/// Windows v10: faces found by Windows' face detector make "people", not clothing alone.
+final int kOcrVersion = Platform.isWindows ? 10 : 6;
 
 /// Hindi and Tamil text. Neither Apple Vision nor Windows OCR reads these scripts, so
 /// Tesseract reads every picture, scanned page and video frame as well, with the models
@@ -189,7 +190,7 @@ class NativeOcrEngine implements OcrEngine {
     final ms = r['ms'];
     return ImageReading(
       (r['text'] as String?) ?? '',
-      parseNativeLabels((r['labels'] as List?) ?? const []),
+      parseNativeLabels((r['labels'] as List?) ?? const [], faces: (r['faces'] as num?)?.toInt()),
       ms is Map ? {for (final e in ms.entries) '${e.key}': (e.value as num).toInt()} : null,
     );
   }
@@ -197,7 +198,10 @@ class NativeOcrEngine implements OcrEngine {
 
 /// Native labels: Apple Vision's are search words already ([id, confidence]); Windows
 /// sends raw model classes (["imagenet:<id>", p]), mapped onto the same search words.
-List<ImageLabel> parseNativeLabels(List<Object?> raw) {
+/// [faces]: faces Windows found (null or -1: not looked for). When looked for, "people"
+/// comes from faces, not from clothing – a necklace on a stand or a gown in a shop
+/// isn't a person.
+List<ImageLabel> parseNativeLabels(List<Object?> raw, {int? faces}) {
   final vision = <ImageLabel>[];
   final imagenet = <(int, double)>[];
   for (final l in raw) {
@@ -211,7 +215,12 @@ List<ImageLabel> parseNativeLabels(List<Object?> raw) {
       vision.add(ImageLabel(id, p));
     }
   }
-  return imagenet.isEmpty ? vision : [...vision, ...labelsFromImagenet(imagenet)];
+  final checked = faces != null && faces >= 0;
+  final out = imagenet.isEmpty ? vision : [...vision, ...labelsFromImagenet(imagenet, peopleFromClothes: !checked)];
+  if (checked && faces > 0 && !out.any((l) => l.id == 'people')) {
+    out.insert(0, const ImageLabel('people', kFacePeopleConfidence));
+  }
+  return out;
 }
 
 /// Google ML Kit – fully on-device, no network, bundled Latin model.

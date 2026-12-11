@@ -14,6 +14,7 @@
 #include <winrt/Windows.Globalization.h>
 #include <winrt/Windows.Graphics.Imaging.h>
 #include <winrt/Windows.Media.Editing.h>
+#include <winrt/Windows.Media.FaceAnalysis.h>
 #include <winrt/Windows.Media.MediaProperties.h>
 #include <winrt/Windows.Media.Ocr.h>
 #include <winrt/Windows.Media.Transcoding.h>
@@ -866,6 +867,44 @@ class Classifier {
   winrt::hstring output_;
 };
 
+// ------------------------------------------------------------------ faces
+
+// Faces are looked for at most this size (longest side): a face 1/30 of a 1280 px
+// picture is still ~40 px, above what the detector finds.
+constexpr uint32_t kFaceSide = 1280;
+
+// Faces in the picture (Windows.Media.FaceAnalysis, built into Windows), or -1 when
+// the detector isn't available. The classifier has no person class: without this,
+// "people" was guessed from clothing alone (a necklace on a stand, a book cover).
+int CountFaces(const Pixels& p, uint32_t side) {
+  thread_local winrt::Windows::Media::FaceAnalysis::FaceDetector detector{nullptr};
+  thread_local bool tried = false;
+  if (!tried) {
+    tried = true;
+    try {
+      if (winrt::Windows::Media::FaceAnalysis::FaceDetector::IsSupported()) {
+        detector = winrt::Windows::Media::FaceAnalysis::FaceDetector::CreateAsync().get();
+      }
+    } catch (...) {
+      detector = nullptr;
+    }
+  }
+  if (!detector || p.bgra.empty()) return -1;
+  // Never from the enlarged picture: its size as stored, at most kFaceSide.
+  const Pixels g = Shrink(p, side > 0 ? (std::min)(side, kFaceSide) : kFaceSide);
+  const uint32_t n = g.width * g.height;
+  wss::Buffer buffer(n);
+  buffer.Length(n);
+  uint8_t* gray = buffer.data();
+  for (uint32_t i = 0; i < n; i++) {
+    const uint8_t* px = &g.bgra[static_cast<size_t>(i) * 4];
+    gray[i] = static_cast<uint8_t>((114 * px[0] + 587 * px[1] + 299 * px[2]) / 1000);  // BGRA
+  }
+  const auto bitmap =
+      wgi::SoftwareBitmap::CreateCopyFromBuffer(buffer, wgi::BitmapPixelFormat::Gray8, g.width, g.height);
+  return static_cast<int>(detector.DetectFacesAsync(bitmap).get().Size());
+}
+
 // Top classes as [["imagenet:<id>", p], …]; Dart maps them onto search words.
 EncodableList TopClasses(const std::vector<float>& probs, size_t count) {
   std::vector<size_t> order(probs.size());
@@ -890,7 +929,7 @@ EncodableValue AnalyzeImage(const std::string& path, const std::vector<uint32_t>
     return EncodableValue(out);
   }
   // Time per step, sent back with the result: Dart writes averages to the analysis log.
-  int64_t open_ms = 0, decode_ms = 0, ocr_ms = 0, bw_ms = 0, classify_ms = 0;
+  int64_t open_ms = 0, decode_ms = 0, ocr_ms = 0, bw_ms = 0, classify_ms = 0, faces_ms = 0;
   auto t = std::chrono::steady_clock::now();
   const auto timings = [&]() {
     out[EncodableValue("ms")] = EncodableValue(EncodableMap{
@@ -899,6 +938,7 @@ EncodableValue AnalyzeImage(const std::string& path, const std::vector<uint32_t>
         {EncodableValue("ocr"), EncodableValue(ocr_ms)},
         {EncodableValue("bw"), EncodableValue(bw_ms)},
         {EncodableValue("classify"), EncodableValue(classify_ms)},
+        {EncodableValue("faces"), EncodableValue(faces_ms)},
     });
     return EncodableValue(out);
   };
@@ -925,6 +965,12 @@ EncodableValue AnalyzeImage(const std::string& path, const std::vector<uint32_t>
     t = std::chrono::steady_clock::now();
     out[EncodableValue("text")] = EncodableValue(OcrPicture(bitmap, side, &bw_ms, &pixels));
     ocr_ms = MsSince(t) - bw_ms;
+  } catch (...) {
+  }
+  try {
+    t = std::chrono::steady_clock::now();
+    out[EncodableValue("faces")] = EncodableValue(CountFaces(pixels, side));
+    faces_ms = MsSince(t);
   } catch (...) {
   }
   try {

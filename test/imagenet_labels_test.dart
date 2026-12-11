@@ -69,6 +69,17 @@ void main() {
     expect(parseNativeLabels([['sari', 0.9]]).single.id, 'sari');
   });
 
+  test('Windows: with faces looked for, people come from faces, not clothing', () {
+    Set<String> ids(List<ImageLabel> ls) => ls.map((l) => l.id).toSet();
+    final gown = [['imagenet:578', 0.9]];
+    expect(ids(parseNativeLabels(gown)), contains('people')); // older builds: clothing
+    expect(ids(parseNativeLabels(gown, faces: -1)), contains('people')); // no detector
+    expect(ids(parseNativeLabels(gown, faces: 0)), isNot(contains('people')));
+    expect(ids(parseNativeLabels(gown, faces: 2)), containsAll(['people', 'gown']));
+    expect(ids(parseNativeLabels([['imagenet:679', 0.8]], faces: 0)), isNot(contains('people')));
+    expect(ids(parseNativeLabels([['imagenet:679', 0.8]], faces: 1)), contains('people'));
+  });
+
   test('every Windows category word is one the search vocabulary reaches', () {
     final cats = <String>{
       for (var i = 0; i < 1000; i++) ...imagenetCategories(i),

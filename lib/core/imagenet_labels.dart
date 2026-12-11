@@ -196,6 +196,9 @@ const _wornGarments = {
 };
 const double _peopleShare = 0.5;
 
+/// "people" when Windows' face detector found a face.
+const double kFacePeopleConfidence = 0.9;
+
 const _objects = <int, List<String>>{
   // clothing
   399: ['clothing', 'dress'], 400: ['clothing', 'gown'], 457: ['clothing', 'necktie'],
@@ -281,7 +284,8 @@ const _objects = <int, List<String>>{
 /// [top] = (class id, probability) pairs from the model. Returns labels like the macOS
 /// classifier's: category probabilities are summed (ten bird species at 0.08 each are
 /// a confident "bird"), raw class names kept when the model is sure of them.
-List<ImageLabel> labelsFromImagenet(Iterable<(int, double)> top) {
+/// [peopleFromClothes]: worn garments count as people – only when faces weren't looked for.
+List<ImageLabel> labelsFromImagenet(Iterable<(int, double)> top, {bool peopleFromClothes = true}) {
   final score = <String, double>{}; // categories: summed over their classes
   final raw = <String, double>{}; // a class's own name: its own probability
   void add(String id, double p) => score[id] = ((score[id] ?? 0) + p).clamp(0.0, 1.0);
@@ -292,7 +296,7 @@ List<ImageLabel> labelsFromImagenet(Iterable<(int, double)> top) {
       add(c, p);
     }
     if (_drapedGarments.contains(i)) add('sari', p * _sariShare);
-    if (_wornGarments.contains(i)) add('people', p * _peopleShare);
+    if (peopleFromClothes && _wornGarments.contains(i)) add('people', p * _peopleShare);
     // A chain is often a necklace in a photo, but not always (a bike chain): half counts.
     if (i == 488) add('jewelry', p * 0.5);
     if (_in(i, 948, 957)) add('fruit', p);
