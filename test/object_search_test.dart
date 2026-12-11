@@ -44,24 +44,28 @@ void main() {
     expect(paths('birds in sky'), isEmpty); // no picture has both
   });
 
-  test('man / woman / boy / girl: only pictures whose clothing says so, not every person', () {
+  test('man / woman / boy / girl: people pictures, minus those whose clothing says otherwise', () {
     final e = SearchEngine();
-    final saree = photo('/g/saree.jpg', [('people', .5), ('sari', .6), ('clothing', .9)]);
-    final suit = photo('/g/suit.jpg', [('people', .5), ('suit', .7), ('clothing', .9)]);
-    final jewels = photo('/g/jewels.jpg', [('people', .4), ('jewelry', .8), ('necklace', .8)]);
-    final person = photo('/g/person.jpg', [('people', .9)]);
-    for (final f in [saree, suit, jewels, person]) {
+    final saree = photo('/g/saree.jpg', [('people', .9), ('sari', .6), ('clothing', .9)]);
+    final suit = photo('/g/suit.jpg', [('people', .9), ('suit', .7), ('clothing', .9)]);
+    final jewels = photo('/g/jewels.jpg', [('jewelry', .8), ('necklace', .8)]); // nobody in it
+    final person = photo('/g/person.jpg', [('adult', .95), ('people', .95)]);
+    final tiger = photo('/g/tiger.jpg', [('animal', .9), ('tiger', .9)]);
+    for (final f in [saree, suit, jewels, person, tiger]) {
       e.upsert(f);
     }
-    Set<String> found(String q) => e.find(q).hits.map((h) => h.file.path).toSet();
-    for (final q in ['boy', 'boys', 'man', 'men', 'male', 'Men']) {
-      expect(found(q), {suit.path}, reason: q);
+    List<String> found(String q) => e.find(q).hits.map((h) => h.file.path).toList();
+    for (final q in ['boy', 'boys', 'man', 'men', 'mens', 'male', 'gents', 'Men']) {
+      expect(found(q), [suit.path, person.path], reason: q); // clothing that agrees first
     }
     for (final q in ['girl', 'girls', 'woman', 'women', 'female', 'ladies']) {
-      expect(found(q), {saree.path}, reason: q);
+      expect(found(q), [saree.path, person.path], reason: q);
     }
-    expect(found('people'), {saree.path, suit.path, jewels.path, person.path});
-    expect(e.find('boys').hits.single.objects.single.id, 'suit');
+    expect(found('people').toSet(), {saree.path, suit.path, person.path});
+    expect(found('human').toSet(), {saree.path, suit.path, person.path});
+    expect(e.find('boys').hits.first.objects.map((l) => l.id), contains('suit'));
+    expect(e.find('boys').hits.last.objects.single.id, 'people');
+    expect(found('woman wearing saree'), [saree.path]);
   });
 
   test('dress finds dress-like garments: gowns, wedding dresses, saris', () {

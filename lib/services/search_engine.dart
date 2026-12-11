@@ -106,7 +106,7 @@ class SearchEngine {
       }
     }
     if (f.labels.isNotEmpty) {
-      final keys = {for (final l in f.labels) ...labelWords(l.id)}.toList();
+      final keys = pictureWords(f.labels.map((l) => l.id)).toList();
       for (final k in keys) {
         (_labelWords[k] ??= {}).add(id);
       }
@@ -570,10 +570,7 @@ class _Run {
   final _textIds = <int>{}; // found by name or text – object matches are added to them
   bool _objectsDone = false;
 
-  List<ImageLabel> _matchedLabels(IndexedFile f) => [
-        for (final l in f.labels)
-          if (labelWords(l.id).any(objKeys.contains)) l,
-      ];
+  List<ImageLabel> _matchedLabels(IndexedFile f) => matchedLabels(f.labels, objKeys);
 
   late final bool _namesOnly = query.trim().length < 2;
 

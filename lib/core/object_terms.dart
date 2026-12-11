@@ -2,6 +2,8 @@
 /// scene labels the on-device image classifier produces ("sari", "people", "bird", "rocks").
 library;
 
+import 'indexed_file.dart';
+
 /// Words that don't name a thing in the picture.
 const _stopWords = <String>{
   'a', 'an', 'the', 'in', 'on', 'at', 'of', 'with', 'and', 'or', 'by', 'for', 'to', 'near',
@@ -48,9 +50,9 @@ const _aliases = <String, List<String>>{
   'tool': ['tool'], 'hammer': ['hammer'],
   // people
   'person': ['people'], 'people': ['people'], 'human': ['people'],
-  // Neither classifier tells men from women (Windows' has no person class at all), so
-  // these match only pictures whose clothing says so – see [_womanLabels], [_manLabels].
-  // As "people" they found everyone: "boys" listed women in sarees and jewellery photos.
+  // Neither classifier tells men from women, and no extra model is used (all offline,
+  // nothing bundled): see [pictureWords] – pictures of people, minus those whose
+  // clothing says otherwise; clothing that agrees ranks first.
   'woman': ['woman'], 'women': ['woman'], 'lady': ['woman'], 'ladies': ['woman'],
   'girl': ['woman'], 'female': ['woman'], 'bride': ['woman'],
   'man': ['man'], 'men': ['man'], 'boy': ['man'], 'male': ['man'], 'gent': ['man'],
@@ -112,6 +114,49 @@ const _womanLabels = {
 
 /// Labels of clothing worn by men – "man", "boy", "male" match pictures labelled so.
 const _manLabels = {'suit', 'tuxedo', 'necktie', 'bow_tie', 'windsor_tie', 'groom', 'swimming_trunks'};
+
+/// Labels that mean someone is in the picture.
+const _peopleLabels = {'people', 'adult', 'child', 'baby', 'teen', 'person', 'crowd'};
+
+/// A picture of people, gender not shown: at most 0.5, so below every picture whose
+/// clothing agrees (those get 0.5 and up – see [matchedLabels]).
+const _anyGenderShare = 0.5;
+
+/// The words a picture is indexed under. A picture of people also counts as "man"
+/// unless its clothing is women's, and as "woman" unless it is men's: the classifiers
+/// can't tell men from women, so "boys" finds the people pictures without a saree or
+/// gown, and "girls" those without a suit or tie.
+Set<String> pictureWords(Iterable<String> labelIds) {
+  final ids = labelIds.toList();
+  final words = {for (final id in ids) ...labelWords(id)};
+  if (ids.any(_peopleLabels.contains)) {
+    if (!ids.any(_womanLabels.contains)) words.add('man');
+    if (!ids.any(_manLabels.contains)) words.add('woman');
+  }
+  return words;
+}
+
+/// The labels of [labels] that answer [keys] – shown on the result and ranking it.
+/// "man" / "woman": clothing that says so counts 0.5 + half its confidence (a suit at
+/// 0.34 is still surer than any face without one); found only through [pictureWords]'
+/// people rule, the people label at [_anyGenderShare] of its confidence.
+List<ImageLabel> matchedLabels(List<ImageLabel> labels, Set<String> keys) {
+  final asked = keys.where((k) => k == 'man' || k == 'woman').toSet();
+  final out = [
+    for (final l in labels)
+      if (labelWords(l.id).any(keys.contains))
+        labelWords(l.id).any(asked.contains) ? ImageLabel(l.id, 0.5 + l.confidence / 2) : l,
+  ];
+  if (asked.isEmpty) return out;
+  final covered = {for (final l in out) ...labelWords(l.id)};
+  if (asked.every(covered.contains)) return out;
+  final words = pictureWords(labels.map((l) => l.id));
+  if (!asked.any(words.contains)) return out;
+  final people = labels.where((l) => l.id == 'people').firstOrNull ??
+      labels.where((l) => _peopleLabels.contains(l.id)).firstOrNull;
+  if (people == null) return out;
+  return [...out, ImageLabel(people.id, people.confidence * _anyGenderShare)];
+}
 
 /// The words a label is indexed under: "wedding_dress" → wedding_dress, wedding, dress,
 /// woman ([_womanLabels], [_manLabels]).
