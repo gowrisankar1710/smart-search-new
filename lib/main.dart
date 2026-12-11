@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import 'app_controller.dart';
 import 'core/constants.dart';
+import 'services/user_activity.dart';
 import 'ui/home_screen.dart';
 import 'ui/onboarding_screen.dart';
 import 'ui/theme.dart';
@@ -13,6 +14,7 @@ late final AppLifecycleListener appLifecycle;
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
+  UserActivity.install(); // analysis makes way while someone types or scrolls
   final controller = AppController();
   // Quitting saves what was read since the last save, so the next start doesn't read it again.
   appLifecycle = AppLifecycleListener(onExitRequested: () async {

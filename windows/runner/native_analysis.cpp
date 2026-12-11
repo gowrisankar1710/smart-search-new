@@ -87,6 +87,43 @@ void RunInBackground(std::function<void()> work) {
   }).detach();
 }
 
+// ------------------------------------------------------------------ power
+
+// Battery saver, or on battery at this charge or below: low power.
+constexpr int kLowBatteryPercent = 20;
+
+struct PowerState {
+  bool on_battery = false;
+  int percent = -1;  // -1: unknown / no battery
+  bool saver = false;
+};
+
+PowerState ReadPower() {
+  PowerState p;
+  SYSTEM_POWER_STATUS s{};
+  if (!GetSystemPowerStatus(&s)) return p;
+  p.on_battery = s.ACLineStatus == 0;
+  p.percent = s.BatteryLifePercent == 255 ? -1 : static_cast<int>(s.BatteryLifePercent);
+  p.saver = (s.SystemStatusFlag & 1) != 0;  // battery saver on
+  return p;
+}
+
+bool IsLowPower(const PowerState& p) {
+  return p.saver || (p.on_battery && p.percent >= 0 && p.percent <= kLowBatteryPercent);
+}
+
+// Low power: this thread at the lowest priority and in Windows' power-saving mode
+// (EcoQoS – efficiency cores, lower clock), so a PC on battery saver or busy with
+// another app keeps its CPU for the window and that app. Otherwise normal again.
+void UseLowPower(bool low) {
+  THREAD_POWER_THROTTLING_STATE state{};
+  state.Version = THREAD_POWER_THROTTLING_CURRENT_VERSION;
+  state.ControlMask = THREAD_POWER_THROTTLING_EXECUTION_SPEED;
+  state.StateMask = low ? THREAD_POWER_THROTTLING_EXECUTION_SPEED : 0;
+  SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &state, sizeof(state));
+  SetThreadPriority(GetCurrentThread(), low ? THREAD_PRIORITY_LOWEST : THREAD_PRIORITY_NORMAL);
+}
+
 // Images: a few long-lived workers, so each keeps its OCR engine (created once per
 // thread) instead of building one per picture. Sized to the CPU, like the Dart side.
 class ImagePool {
@@ -135,6 +172,7 @@ class ImagePool {
     // HandleVideo); two cores always stay free (pool and lane sizes).
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
     winrt::init_apartment(winrt::apartment_type::multi_threaded);
+    bool low = false;
     for (;;) {
       std::function<void()> work;
       {
@@ -142,6 +180,12 @@ class ImagePool {
         ready_.wait(lock, [this]() { return !jobs_.empty(); });
         work = std::move(jobs_.front());
         jobs_.pop_front();
+      }
+      // Checked before every picture (microseconds): plugging in or out takes effect at once.
+      const bool now_low = IsLowPower(ReadPower());
+      if (now_low != low) {
+        low = now_low;
+        UseLowPower(low);
       }
       try {
         work();
@@ -1257,6 +1301,14 @@ void HandleOcr(const flutter::MethodCall<EncodableValue>& call, std::unique_ptr<
     }
     ConfigureIndic(*bin, *tessdata, *languages);
     result->Success();
+    return;
+  }
+  if (method == "power") {
+    // On battery, charge, battery saver: Dart slows its readers down on low power.
+    const PowerState p = ReadPower();
+    result->Success(EncodableValue(EncodableMap{{EncodableValue("onBattery"), EncodableValue(p.on_battery)},
+                                                {EncodableValue("percent"), EncodableValue(p.percent)},
+                                                {EncodableValue("saver"), EncodableValue(p.saver)}}));
     return;
   }
   if (method == "info") {

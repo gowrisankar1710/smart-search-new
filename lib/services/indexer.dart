@@ -16,6 +16,7 @@ import 'index_store.dart';
 import 'locations.dart';
 import 'ocr_service.dart';
 import 'search_engine.dart';
+import 'user_activity.dart';
 import 'video_service.dart';
 
 enum IndexPhase { preparing, scanning, analysing, done }
@@ -1454,8 +1455,16 @@ class Indexer {
         /// reader the priority types could use, and no reader idles while work is left.
         Future<void> textLane(ExtractWorker w, {bool pdfFirst = false}) async {
           activeWorkers++;
+          var took = Duration.zero; // the last batch's reading time, for [UserActivity.rest]
           try {
             while (!timeUp()) {
+              await UserActivity.rest(took);
+              took = Duration.zero;
+              if (UserActivity.active) {
+                // Someone is typing or scrolling: no new batch until they pause.
+                await UserActivity.idle();
+                continue;
+              }
               if (busy > 0 && ProcessInfo.currentRss > _memSoftLimitBytes) {
                 // Memory is high: let the files being read finish first.
                 memoryPauses++;
@@ -1475,6 +1484,7 @@ class Indexer {
               }
               busy++;
               final List<ExtractResult> results;
+              final runClock = Stopwatch()..start();
               try {
                 // PDFs go to the PDFium reader when there is one.
                 final reader = isBackgroundPdf(batch.first.ext) ? (_pdfReader ?? w) : w;
@@ -1488,6 +1498,7 @@ class Indexer {
                 rethrow;
               } finally {
                 busy--;
+                took = runClock.elapsed;
               }
               if (_cancelled && deadline == null) {
                 flying(batch.first.ext, -batch.length);
@@ -1501,7 +1512,8 @@ class Indexer {
               // stays smooth.
               final slice = Stopwatch()..start();
               for (final r in results) {
-                if (slice.elapsedMilliseconds >= 4) {
+                // (1 ms while someone types or scrolls.)
+                if (slice.elapsedMilliseconds >= (UserActivity.active ? 1 : 4)) {
                   await Future<void>.delayed(Duration.zero);
                   slice.reset();
                 }
@@ -1682,7 +1694,15 @@ class Indexer {
         }
 
         Future<void> ocrLane() async {
+          var took = Duration.zero; // the last picture's reading time, for [UserActivity.rest]
           while (!timeUp()) {
+            await UserActivity.rest(took);
+            took = Duration.zero;
+            if (UserActivity.active) {
+              // Someone is typing or scrolling: no new picture until they pause.
+              await UserActivity.idle();
+              continue;
+            }
             if (oi >= ocrQ.length) {
               // Text readers may still hand over scanned PDFs – wait for them.
               if (activeWorkers == 0 && !keepWaiting()) return;
@@ -1771,6 +1791,7 @@ class Indexer {
               flying(f.ext, -1);
               if (picture) imgOcrBusy--;
             }
+            took = ocrClock.elapsed;
             if (again) continue;
             ots
               ..ocrSecs += ocrClock.elapsedMicroseconds / 1e6

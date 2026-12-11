@@ -20,6 +20,7 @@ import 'services/ocr_service.dart';
 import 'services/permissions.dart';
 import 'services/recent_searches.dart';
 import 'services/search_engine.dart';
+import 'services/user_activity.dart';
 import 'services/video_service.dart';
 
 class IndexStats {
@@ -340,8 +341,10 @@ class AppController extends ChangeNotifier {
       }
     }
     final now = DateTime.now();
+    // Every update rebuilds the window: while someone types or scrolls, every 3 s.
+    final every = UserActivity.active ? 3000 : 1000;
     if (pr.phase == IndexPhase.done ||
-        now.difference(_lastNotify).inMilliseconds > 1000) {
+        now.difference(_lastNotify).inMilliseconds > every) {
       _lastNotify = now;
       notifyListeners();
     }
