@@ -477,7 +477,8 @@ std::vector<std::string> IndicLines(const wgi::SoftwareBitmap& bitmap, bool engl
   return out;
 }
 
-// Pictures smaller than this are enlarged before OCR (see Decode).
+// Video frames smaller than this are enlarged before OCR (see Decode); pictures use
+// kPictureOcrMinSide.
 constexpr uint32_t kOcrMinSide = 1800;
 
 // Pictures smaller than this (longest side, pixels) aren't analysed – as on macOS.
@@ -489,6 +490,19 @@ constexpr uint32_t kMinPictureSide = 32;
 // From this size up the classifier also looks at the centre crop – as macOS takes its
 // close-ups from 256 px: below it they only added false labels while doubling the time.
 constexpr uint32_t kMinCentreCropSide = 256;
+
+// Pictures (PNG, JPG…) are read by OCR at this size, not the file's own: shrunk in
+// memory, the file itself is never changed. Windows OCR time grows with the pixels, and
+// at 2600 px (enlarged to 1800) a PNG took several times longer than on macOS. Text of a
+// 1080x2400 phone or 1920x1080 desktop screenshot stays 20+ px tall at 1800.
+constexpr uint32_t kPictureOcrMaxSide = 1800;
+// Small pictures are enlarged (up to 2.5x) only towards this, not 1800: a 400-480 px
+// picture is still enlarged as much as before; larger ones less, as their text is larger.
+constexpr uint32_t kPictureOcrMinSide = 1200;
+
+uint32_t OcrMaxSide();
+// Size pictures are read at (see kPictureOcrMaxSide).
+uint32_t PictureOcrMaxSide() { return (std::min)(OcrMaxSide(), kPictureOcrMaxSide); }
 
 // Camera photos are 4000+ px; text stays readable at 2600 and OCR takes about half as long.
 uint32_t OcrMaxSide() {
@@ -524,21 +538,71 @@ std::string Ocr(const wgi::SoftwareBitmap& bitmap) {
 // coloured arrows) entirely, and read them in this black-and-white version.
 constexpr uint32_t kBlackAndWhiteCut = 170;
 
-wgi::SoftwareBitmap BlackAndWhite(const wgi::SoftwareBitmap& bitmap) {
-  const uint32_t w = static_cast<uint32_t>(bitmap.PixelWidth());
-  const uint32_t h = static_cast<uint32_t>(bitmap.PixelHeight());
-  const uint32_t size = w * h * 4;
-  wss::Buffer buffer(size);
+// Pixels of an upright BGRA bitmap.
+struct Pixels {
+  uint32_t width = 0;
+  uint32_t height = 0;
+  std::vector<uint8_t> bgra;
+};
+
+Pixels ReadPixels(const wgi::SoftwareBitmap& bitmap) {
+  Pixels p;
+  p.width = static_cast<uint32_t>(bitmap.PixelWidth());
+  p.height = static_cast<uint32_t>(bitmap.PixelHeight());
+  wss::Buffer buffer(p.width * p.height * 4);
   bitmap.CopyToBuffer(buffer);
+  p.bgra.assign(buffer.data(), buffer.data() + static_cast<size_t>(p.width) * p.height * 4);
+  return p;
+}
+
+// |p| scaled down (box filter, like the decoder's Fant) so its long side is at most
+// |max_side|; returned as is when already that small. Done in memory from pixels
+// already decoded: decoding the PNG again (inflating all of it) cost more.
+Pixels Shrink(const Pixels& p, uint32_t max_side) {
+  const uint32_t long_side = (std::max)(p.width, p.height);
+  if (max_side == 0 || long_side <= max_side || p.bgra.empty()) return p;
+  const double s = static_cast<double>(max_side) / long_side;
+  Pixels o;
+  o.width = (std::max)(1u, static_cast<uint32_t>(std::lround(p.width * s)));
+  o.height = (std::max)(1u, static_cast<uint32_t>(std::lround(p.height * s)));
+  o.bgra.resize(static_cast<size_t>(o.width) * o.height * 4);
+  for (uint32_t y = 0; y < o.height; y++) {
+    const uint32_t y0 = static_cast<uint32_t>(static_cast<uint64_t>(y) * p.height / o.height);
+    const uint32_t y1 = (std::max)(y0 + 1, static_cast<uint32_t>(static_cast<uint64_t>(y + 1) * p.height / o.height));
+    for (uint32_t x = 0; x < o.width; x++) {
+      const uint32_t x0 = static_cast<uint32_t>(static_cast<uint64_t>(x) * p.width / o.width);
+      const uint32_t x1 = (std::max)(x0 + 1, static_cast<uint32_t>(static_cast<uint64_t>(x + 1) * p.width / o.width));
+      uint32_t sum[4] = {0, 0, 0, 0};
+      for (uint32_t sy = y0; sy < y1; sy++) {
+        const uint8_t* row = &p.bgra[(static_cast<size_t>(sy) * p.width + x0) * 4];
+        for (uint32_t sx = x0; sx < x1; sx++, row += 4) {
+          sum[0] += row[0];
+          sum[1] += row[1];
+          sum[2] += row[2];
+          sum[3] += row[3];
+        }
+      }
+      const uint32_t n = (y1 - y0) * (x1 - x0);
+      uint8_t* out = &o.bgra[(static_cast<size_t>(y) * o.width + x) * 4];
+      for (int c = 0; c < 4; c++) out[c] = static_cast<uint8_t>((sum[c] + n / 2) / n);
+    }
+  }
+  return o;
+}
+
+wgi::SoftwareBitmap BlackAndWhite(const Pixels& p) {
+  const uint32_t size = p.width * p.height * 4;
+  wss::Buffer buffer(size);
   buffer.Length(size);
   uint8_t* px = buffer.data();
+  const uint8_t* src = p.bgra.data();
   for (uint32_t i = 0; i < size; i += 4) {
-    const uint32_t v = (114 * px[i] + 587 * px[i + 1] + 299 * px[i + 2]) / 1000;  // BGRA
+    const uint32_t v = (114 * src[i] + 587 * src[i + 1] + 299 * src[i + 2]) / 1000;  // BGRA
     const uint8_t bw = v < kBlackAndWhiteCut ? 0 : 255;
     px[i] = px[i + 1] = px[i + 2] = bw;
     px[i + 3] = 255;
   }
-  return wgi::SoftwareBitmap::CreateCopyFromBuffer(buffer, wgi::BitmapPixelFormat::Bgra8, w, h,
+  return wgi::SoftwareBitmap::CreateCopyFromBuffer(buffer, wgi::BitmapPixelFormat::Bgra8, p.width, p.height,
                                                    wgi::BitmapAlphaMode::Premultiplied);
 }
 
@@ -550,6 +614,12 @@ std::vector<std::string> SplitLines(const std::string& text);  // below
 // "Q") – a second full OCR of them, enlarged 2.5x, found nothing more.
 constexpr uint32_t kBlackAndWhiteMinSide = 400;
 constexpr size_t kBlackAndWhiteMinChars = 4;
+
+// The black-and-white look is made at most this size (longest side), and never from the
+// enlarged picture: it is for large bold text (prices), readable at this size. At up to
+// 2600 px (and 2.5x enlarged) it was a second full-size OCR of every screenshot with
+// text – about half of a PNG's time on Windows.
+constexpr uint32_t kBlackAndWhiteMaxSide = 1400;
 
 bool WorthSecondLook(const std::string& text, uint32_t side) {
   if (side > 0 && side < kBlackAndWhiteMinSide) return false;
@@ -563,8 +633,10 @@ bool WorthSecondLook(const std::string& text, uint32_t side) {
 // Pictures: the normal reading, then lines a black-and-white look adds – only when
 // [WorthSecondLook]: a photo without text, or an icon, is not read twice. [side]: the
 // picture's longest side as stored (0 = unknown: always worth it if text was read).
+// [pixels]: |bitmap|'s pixels when already read (else read here, only if needed).
 // [bw_ms]: time the second look took, when given.
-std::string OcrPicture(const wgi::SoftwareBitmap& bitmap, uint32_t side = 0, int64_t* bw_ms = nullptr) {
+std::string OcrPicture(const wgi::SoftwareBitmap& bitmap, uint32_t side = 0, int64_t* bw_ms = nullptr,
+                       const Pixels* pixels = nullptr) {
   std::string text = Ocr(bitmap);
   auto engine = OcrEngineForThread();
   if (text.empty() || !engine || !WorthSecondLook(text, side)) return text;
@@ -572,7 +644,9 @@ std::string OcrPicture(const wgi::SoftwareBitmap& bitmap, uint32_t side = 0, int
   try {
     const auto lines = SplitLines(text);
     std::set<std::string> seen(lines.begin(), lines.end());
-    auto result = engine.RecognizeAsync(BlackAndWhite(bitmap)).get();
+    const uint32_t bw_side = side > 0 ? (std::min)(side, kBlackAndWhiteMaxSide) : kBlackAndWhiteMaxSide;
+    const Pixels look = pixels ? Shrink(*pixels, bw_side) : Shrink(ReadPixels(bitmap), bw_side);
+    auto result = engine.RecognizeAsync(BlackAndWhite(look)).get();
     for (const auto& line : result.Lines()) {
       const std::string l = winrt::to_string(line.Text());
       if (l.empty() || !seen.insert(l).second) continue;
@@ -662,23 +736,6 @@ std::string OcrPdf(const std::string& path, const std::vector<uint32_t>& only = 
 }
 
 // ------------------------------------------------------------------ objects (Windows ML)
-
-// Pixels of an upright BGRA bitmap.
-struct Pixels {
-  uint32_t width = 0;
-  uint32_t height = 0;
-  std::vector<uint8_t> bgra;
-};
-
-Pixels ReadPixels(const wgi::SoftwareBitmap& bitmap) {
-  Pixels p;
-  p.width = static_cast<uint32_t>(bitmap.PixelWidth());
-  p.height = static_cast<uint32_t>(bitmap.PixelHeight());
-  wss::Buffer buffer(p.width * p.height * 4);
-  bitmap.CopyToBuffer(buffer);
-  p.bgra.assign(buffer.data(), buffer.data() + static_cast<size_t>(p.width) * p.height * 4);
-  return p;
-}
 
 constexpr uint32_t kSide = 224;
 
@@ -857,19 +914,24 @@ EncodableValue AnalyzeImage(const std::string& path, const std::vector<uint32_t>
   const uint32_t side = (std::max)(decoder.PixelWidth(), decoder.PixelHeight());
   // Icons and bullets: only shape guesses and false labels come out of them.
   if (side > 0 && side < kMinPictureSide) return timings();
+  // Decoded once: OCR reads the bitmap, the black-and-white look and the classifier's
+  // preview are shrunk from its pixels in memory.
+  Pixels pixels;
   try {
     t = std::chrono::steady_clock::now();
-    const auto bitmap = Decode(decoder, OcrMaxSide(), kOcrMinSide);
+    const auto bitmap = Decode(decoder, PictureOcrMaxSide(), kPictureOcrMinSide);
+    pixels = ReadPixels(bitmap);
     decode_ms += MsSince(t);
     t = std::chrono::steady_clock::now();
-    out[EncodableValue("text")] = EncodableValue(OcrPicture(bitmap, side, &bw_ms));
+    out[EncodableValue("text")] = EncodableValue(OcrPicture(bitmap, side, &bw_ms, &pixels));
     ocr_ms = MsSince(t) - bw_ms;
   } catch (...) {
   }
   try {
     t = std::chrono::steady_clock::now();
     // ("small" is a macro in the Windows headers.)
-    const Pixels preview = ReadPixels(Decode(decoder, 448));
+    const Pixels preview = pixels.bgra.empty() ? ReadPixels(Decode(decoder, 448)) : Shrink(pixels, side > 0 ? (std::min)(side, 448u) : 448u);
+    pixels = Pixels();  // the full-size copy is not needed any more
     decode_ms += MsSince(t);
     t = std::chrono::steady_clock::now();
     out[EncodableValue("labels")] = EncodableValue(
@@ -1189,7 +1251,7 @@ void HandleOcr(const flutter::MethodCall<EncodableValue>& call, std::unique_ptr<
       if (full) {
         value = AnalyzeImage(p, pages);
       } else {
-        value = EncodableValue(EndsWithPdf(p) ? OcrPdf(p, pages) : OcrPicture(Decode(OpenFile(p), OcrMaxSide(), kOcrMinSide)));
+        value = EncodableValue(EndsWithPdf(p) ? OcrPdf(p, pages) : OcrPicture(Decode(OpenFile(p), PictureOcrMaxSide(), kPictureOcrMinSide)));
       }
     } catch (...) {
     }
