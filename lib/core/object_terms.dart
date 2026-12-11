@@ -48,9 +48,14 @@ const _aliases = <String, List<String>>{
   'tool': ['tool'], 'hammer': ['hammer'],
   // people
   'person': ['people'], 'people': ['people'], 'human': ['people'],
-  'woman': ['people', 'adult'], 'women': ['people', 'adult'], 'lady': ['people', 'adult'],
-  'ladies': ['people', 'adult'], 'man': ['people', 'adult'], 'men': ['people', 'adult'],
-  'girl': ['people'], 'boy': ['people'], 'adult': ['adult'],
+  // Neither classifier tells men from women (Windows' has no person class at all), so
+  // these match only pictures whose clothing says so – see [_womanLabels], [_manLabels].
+  // As "people" they found everyone: "boys" listed women in sarees and jewellery photos.
+  'woman': ['woman'], 'women': ['woman'], 'lady': ['woman'], 'ladies': ['woman'],
+  'girl': ['woman'], 'female': ['woman'], 'bride': ['woman'],
+  'man': ['man'], 'men': ['man'], 'boy': ['man'], 'male': ['man'], 'gent': ['man'],
+  'gents': ['man'], 'guy': ['man'], 'groom': ['man'],
+  'adult': ['adult'],
   'kid': ['child'], 'children': ['child'], 'child': ['child'], 'baby': ['baby'], 'babies': ['baby'],
   'crowd': ['crowd'], 'selfie': ['people'], 'portrait': ['people'], 'family': ['people'],
   // nature
@@ -98,10 +103,26 @@ Set<String> objectKeys(String typed) {
   return {...?alias, if (alias == null) ...{w, one}};
 }
 
-/// The words a label is indexed under: "wedding_dress" → wedding_dress, wedding, dress.
+/// Labels of clothing worn by women (macOS Vision's and the Windows classes' names) –
+/// "woman", "girl", "female" match pictures labelled with one of them.
+const _womanLabels = {
+  'sari', 'gown', 'wedding_dress', 'bride', 'kimono', 'high_heel', 'dress',
+  'abaya', 'miniskirt', 'hoopskirt', 'overskirt', 'sarong', 'brassiere', 'maillot',
+};
+
+/// Labels of clothing worn by men – "man", "boy", "male" match pictures labelled so.
+const _manLabels = {'suit', 'tuxedo', 'necktie', 'bow_tie', 'windsor_tie', 'groom', 'swimming_trunks'};
+
+/// The words a label is indexed under: "wedding_dress" → wedding_dress, wedding, dress,
+/// woman ([_womanLabels], [_manLabels]).
 List<String> labelWords(String label) {
   final parts = label.split('_');
-  return {label, ...parts.where((p) => p.length >= 2)}.toList();
+  return {
+    label,
+    ...parts.where((p) => p.length >= 2),
+    if (_womanLabels.contains(label)) 'woman',
+    if (_manLabels.contains(label)) 'man',
+  }.toList();
 }
 
 /// "wedding_dress" → "wedding dress".

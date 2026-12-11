@@ -44,6 +44,26 @@ void main() {
     expect(paths('birds in sky'), isEmpty); // no picture has both
   });
 
+  test('man / woman / boy / girl: only pictures whose clothing says so, not every person', () {
+    final e = SearchEngine();
+    final saree = photo('/g/saree.jpg', [('people', .5), ('sari', .6), ('clothing', .9)]);
+    final suit = photo('/g/suit.jpg', [('people', .5), ('suit', .7), ('clothing', .9)]);
+    final jewels = photo('/g/jewels.jpg', [('people', .4), ('jewelry', .8), ('necklace', .8)]);
+    final person = photo('/g/person.jpg', [('people', .9)]);
+    for (final f in [saree, suit, jewels, person]) {
+      e.upsert(f);
+    }
+    Set<String> found(String q) => e.find(q).hits.map((h) => h.file.path).toSet();
+    for (final q in ['boy', 'boys', 'man', 'men', 'male', 'Men']) {
+      expect(found(q), {suit.path}, reason: q);
+    }
+    for (final q in ['girl', 'girls', 'woman', 'women', 'female', 'ladies']) {
+      expect(found(q), {saree.path}, reason: q);
+    }
+    expect(found('people'), {saree.path, suit.path, jewels.path, person.path});
+    expect(e.find('boys').hits.single.objects.single.id, 'suit');
+  });
+
   test('dress finds dress-like garments: gowns, wedding dresses, saris', () {
     expect(paths('dress'), {gown.path, sari.path});
     expect(paths('wedding dress'), {gown.path});
