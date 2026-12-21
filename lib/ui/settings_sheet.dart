@@ -7,6 +7,7 @@ import '../services/locations.dart';
 import '../services/ocr_service.dart';
 import 'analysis_view.dart';
 import 'format.dart';
+import 'uploads.dart';
 
 void showSettingsSheet(BuildContext context, AppController c) {
   showModalBottomSheet<void>(
@@ -142,6 +143,41 @@ class _SettingsBody extends StatelessWidget {
           },
         ),
       const Divider(height: 32),
+      if (c.uploadMode) ...[
+        // Upload mode: no folders – only the uploaded files are searched.
+        Text('Upload mode', style: tt.titleMedium?.copyWith(fontWeight: FontWeight.w600)),
+        const SizedBox(height: 4),
+        Text(
+          'Only the ${formatCount(c.uploadedFiles.length)} files you uploaded are analysed and searched.',
+          style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+        ),
+        const SizedBox(height: 12),
+        OutlinedButton.icon(
+          icon: const Icon(Icons.upload_file_rounded),
+          label: const Text('Upload more files'),
+          onPressed: () {
+            Navigator.of(context).pop();
+            showUploadDialog(hostContext, c);
+          },
+        ),
+        const SizedBox(height: 8),
+        FilledButton.tonalIcon(
+          icon: const Icon(Icons.public_rounded),
+          label: const Text('Switch to All folders'),
+          onPressed: () {
+            Navigator.of(context).pop();
+            confirmSwitchToAllFolders(hostContext, c);
+          },
+        ),
+      ] else
+        ..._locations(context, c),
+    ]);
+  }
+
+  List<Widget> _locations(BuildContext context, AppController c) {
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+    return [
       Text('Search locations', style: tt.titleMedium?.copyWith(fontWeight: FontWeight.w600)),
       const SizedBox(height: 4),
       for (final r in c.roots)
@@ -184,7 +220,7 @@ class _SettingsBody extends StatelessWidget {
         Text('Last analysed ${formatDate(c.store.lastRun!)}',
             textAlign: TextAlign.center, style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant)),
       ],
-    ]);
+    ];
   }
 }
 

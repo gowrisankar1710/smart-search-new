@@ -34,6 +34,12 @@ The first analysis after install, and every manual re-analysis, is **hard-capped
 
 Whatever didn't fit is read afterwards by one gentle background worker. You can pause it in the index settings sheet.
 
+## Two ways to analyse
+
+The start screen offers **All folders** (the default: every folder and drive, as above) or **Upload files**: pick as many files as you like, of any type, with **Add more**, then **Start analysis**. In upload mode only those files are analysed and searched; no folder is walked or watched. On phones the picked files are copied into the app's own folder (the system's copies are temporary); on computers they are read where they are.
+
+The Search page can upload more files at any time (sidebar, or the upload button on narrow screens) and lists every uploaded file with its progress. In upload mode, **Switch to All folders** asks before disconnecting the uploaded files, then goes back to the start screen.
+
 ## Search ranking ("smart" part)
 
 `lib/services/search_engine.dart` is an inverted index with three fields (name, folders, content):

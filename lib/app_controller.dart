@@ -5,6 +5,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 
 import 'core/constants.dart';
 import 'core/file_types.dart';
@@ -250,9 +251,10 @@ class AppController extends ChangeNotifier {
       return skip.any(lower.startsWith);
     }
 
+    final uploaded = store.uploadedFiles.toSet(); // picked by the user: kept wherever they are
     final wrong = [
       for (final path in store.files.keys)
-        if (cleanPath(path) != path || skipped(path)) path,
+        if (!uploaded.contains(path) && (cleanPath(path) != path || skipped(path))) path,
     ];
     for (final path in wrong) {
       store.files.remove(path);
@@ -353,7 +355,8 @@ class AppController extends ChangeNotifier {
   void _autoScan() {
     if (!ready || contentLoading != null || !store.initialDone || roots.isEmpty) return;
     // Watched folders report new files at once; the full disk walk is then only a safety net.
-    final scanDue = _scanDue;
+    // Upload mode walks no folders: only the uploaded files are read.
+    final scanDue = !store.uploadMode && _scanDue;
     if (indexer.isRunning) {
       // Reading what was already found (large files, videos at minutes each) can go on
       // for hours. Until the drives have been walked once, it must not hold that walk
@@ -373,7 +376,7 @@ class AppController extends ChangeNotifier {
     unawaited(() async {
       try {
         final summary = await indexer.run(
-          roots: roots,
+          roots: _readRoots,
           skipPaths: Locations.skipPaths(),
           scan: scanDue,
           analyze: readFiles,
@@ -418,7 +421,10 @@ class AppController extends ChangeNotifier {
 
   // ------------------------------------------------------------------ live folder watching
 
-  void _rewatch() => watcher.watch([for (final r in roots) r.path], Locations.skipPaths());
+  void _rewatch() {
+    if (store.uploadMode) return watcher.stop(); // no folders: only the uploaded files
+    watcher.watch([for (final r in roots) r.path], Locations.skipPaths());
+  }
 
   /// Files added/changed while a run is reading; when one finishes, open searches refresh.
   final Set<IndexedFile> _fresh = {};
@@ -433,7 +439,7 @@ class AppController extends ChangeNotifier {
   /// Something changed on disk: index new/changed files by name right away and have
   /// their contents read now; forget files that are gone.
   Future<void> _onDiskChanges(Set<String> paths) async {
-    if (!ready) return;
+    if (!ready || store.uploadMode) return;
     final toRead = <IndexedFile>[];
     final goneFolders = <String>{};
     var changed = false;
@@ -643,11 +649,14 @@ class AppController extends ChangeNotifier {
     _typesLeft.clear();
     readyTypes.clear();
     var seeded = false;
+    final uploads = store.uploadMode;
     final IndexSummary summary;
     try {
       summary = await indexer.run(
-        roots: only ?? roots,
-        skipPaths: Locations.skipPaths(),
+        // Upload mode: the uploaded files are already in the store – no folder is walked.
+        roots: uploads ? uploadRoots : (only ?? roots),
+        skipPaths: uploads ? const [] : Locations.skipPaths(),
+        scan: !uploads,
         onProgress: (pr) {
           onProgress(pr);
           // Once the walk is over, Search may already be open for the first type ready:
@@ -671,7 +680,9 @@ class AppController extends ChangeNotifier {
     if (!_quitting) store.analysing = false;
     backgroundProgress = null;
     unawaited(_countTypes());
-    if (only == null && summary.scanComplete) {
+    if (uploads) {
+      // Nothing to walk.
+    } else if (only == null && summary.scanComplete) {
       // Every root was just walked: the next walk is the usual periodic one.
       _fullScanDone = true;
       _lastAutoScan = DateTime.now();
@@ -947,12 +958,12 @@ class AppController extends ChangeNotifier {
     if (!store.files.values.any((f) => f.isPending)) return;
     // The drives haven't been walked yet and the walk is due: it starts within seconds
     // (_autoScan) and reads the files as well.
-    if (!_fullScanDone && _scanDue && store.initialDone) return;
+    if (!store.uploadMode && !_fullScanDone && _scanDue && store.initialDone) return;
     _readingOnly = true;
     unawaited(() async {
       try {
         await indexer.run(
-          roots: roots,
+          roots: _readRoots,
           skipPaths: const [],
           scan: false,
           maxWorkers: _bgWorkers,
@@ -1015,6 +1026,219 @@ class AppController extends ChangeNotifier {
     unawaited(store.save());
     notifyListeners();
     startBackground();
+  }
+
+
+  // ------------------------------------------------------------------ uploaded files
+
+  /// Only the uploaded files are analysed and searched (see [IndexStore.uploadMode]).
+  bool get uploadMode => store.uploadMode;
+
+  /// The files the user uploaded, oldest first.
+  List<String> get uploadedFiles => List.unmodifiable(store.uploadedFiles);
+
+  /// Uploaded files grouped by folder, for the analysis screen's per-folder progress:
+  /// in upload mode these stand in for the folders that would otherwise be walked.
+  List<ScanRoot> get uploadRoots {
+    final dirs = <String>{for (final f in store.uploadedFiles) p.dirname(f)};
+    return [for (final d in dirs) ScanRoot(d, p.basename(d).isEmpty ? d : p.basename(d), userAdded: true)];
+  }
+
+  /// The folders a background run reports its progress by.
+  List<ScanRoot> get _readRoots => store.uploadMode ? uploadRoots : roots;
+
+  /// Phones hand over a temporary copy of each picked file, which the system may clear:
+  /// uploads are kept in the app's own folder there. Desktops read files where they are.
+  static bool get _copiesUploads => Platform.isAndroid || Platform.isIOS;
+  Directory? _uploadDir;
+
+  Future<Directory> _uploads() async {
+    final d = _uploadDir ??= Directory(p.join((await getApplicationSupportDirectory()).path, 'uploads'));
+    await d.create(recursive: true);
+    return d;
+  }
+
+  bool _isOwnCopy(String path) => _uploadDir != null && p.isWithin(_uploadDir!.path, path);
+
+  /// Opens the system file picker: several files of any type. Returns the paths picked
+  /// (none when cancelled), without uploading them yet – see [useUploads], [addUploads].
+  Future<List<String>> pickFiles() async {
+    final FilePickerResult? r;
+    try {
+      r = await FilePicker.platform.pickFiles(
+        allowMultiple: true,
+        type: FileType.any,
+        dialogTitle: 'Choose files to analyse',
+      );
+    } catch (_) {
+      return const [];
+    }
+    if (r == null) return const [];
+    return [
+      for (final f in r.files)
+        if (f.path != null) p.normalize(f.path!),
+    ];
+  }
+
+  /// Intro screen, upload mode: the index becomes just these files. The analysis screen
+  /// that opens next ([analyse]) reads them.
+  Future<void> useUploads(List<String> paths) async {
+    await indexer.cancel();
+    store.uploadMode = true;
+    watcher.stop();
+    // Only uploaded files are searched: whatever an earlier analysis found goes.
+    store.files.clear();
+    engine.clear();
+    _forgetTypes();
+    store.uploadedFiles.clear();
+    await _connect(paths);
+    revision++;
+    await store.save();
+    notifyListeners();
+  }
+
+  /// Search page: uploads more files and reads them in the background straight away.
+  /// Returns how many were new.
+  Future<int> addUploads(List<String> paths) async {
+    final added = await _connect(paths);
+    if (added.isEmpty) return 0;
+    var needRun = false;
+    for (final f in added) {
+      if (!f.isPending) continue;
+      if (indexer.enqueue(f)) {
+        _fresh.add(f);
+      } else {
+        needRun = true;
+      }
+    }
+    if (needRun && !indexer.isRunning) startBackground();
+    _typesStale = true;
+    revision++;
+    unawaited(store.save());
+    notifyListeners();
+    return added.length;
+  }
+
+  /// Adds [paths] to the uploads and to the index (by name now; contents once read).
+  /// Files already uploaded, folders and files that can't be opened are left out.
+  Future<List<IndexedFile>> _connect(List<String> paths) async {
+    final out = <IndexedFile>[];
+    if (_copiesUploads) await _uploads(); // where own copies live, for [_isOwnCopy]
+    final known = store.uploadedFiles.toSet();
+    for (final picked in paths) {
+      if (known.contains(picked)) continue;
+      final FileStat st;
+      try {
+        st = await FileStat.stat(picked);
+      } catch (_) {
+        continue;
+      }
+      if (st.type != FileSystemEntityType.file) continue;
+      var path = picked;
+      if (_copiesUploads && !_isOwnCopy(picked)) {
+        try {
+          path = await _copyIn(picked);
+        } catch (_) {
+          continue;
+        }
+      }
+      if (!known.add(path)) continue;
+      store.uploadedFiles.add(path);
+      final ms = st.modified.millisecondsSinceEpoch;
+      final old = store.files[path];
+      if (old != null && old.size == st.size && old.modifiedMs == ms) {
+        out.add(old); // already analysed (a file inside the searched folders)
+        continue;
+      }
+      final f = IndexedFile(path: path, size: st.size, modifiedMs: ms);
+      if (!(hasExtractableText(f.ext) || isOcrCandidate(f.ext) || isReadableVideo(f.ext, f.size))) {
+        f.status = IndexStatus.nameOnly; // found by name: nothing inside can be read
+      }
+      store.files[path] = f;
+      engine.upsert(f, contentTf: const {});
+      out.add(f);
+    }
+    if (_copiesUploads) {
+      try {
+        await FilePicker.platform.clearTemporaryFiles(); // the picker's copies: kept in ours now
+      } catch (_) {}
+    }
+    if (out.isNotEmpty) store.dirty = true;
+    return out;
+  }
+
+  /// Copies a picked file into the app's uploads folder, under a name not taken yet.
+  Future<String> _copyIn(String src) async {
+    final dir = await _uploads();
+    final base = p.basenameWithoutExtension(src);
+    final ext = p.extension(src);
+    var dest = p.join(dir.path, p.basename(src));
+    for (var n = 2; await File(dest).exists(); n++) {
+      dest = p.join(dir.path, '$base ($n)$ext');
+    }
+    await File(src).copy(dest);
+    return dest;
+  }
+
+  /// Is [path] inside a folder that is searched anyway (all-folders mode)?
+  bool _inRoots(String path) => roots.any((r) => p.isWithin(r.path, path));
+
+  /// Takes one uploaded file out of the uploads, and out of search unless it lies in a
+  /// searched folder (all-folders mode).
+  Future<void> removeUpload(String path) async {
+    if (!store.uploadedFiles.remove(path)) return;
+    if (_copiesUploads) await _uploads();
+    _disconnect(path);
+    _typesStale = true;
+    revision++;
+    unawaited(store.save());
+    notifyListeners();
+  }
+
+  void _disconnect(String path) {
+    if (store.uploadMode || !_inRoots(path)) {
+      store.files.remove(path);
+      engine.remove(path);
+      store.dirty = true;
+    }
+    if (_isOwnCopy(path)) {
+      unawaited(File(path).delete().then((_) {}, onError: (_) {}));
+    }
+  }
+
+  /// Upload mode → all-folders mode: every uploaded file is disconnected (no longer
+  /// searched) and the app goes back to the intro screen, where every folder can be
+  /// analysed.
+  Future<void> disconnectUploads() async {
+    await indexer.cancel();
+    backgroundProgress = null;
+    if (_copiesUploads) await _uploads(); // so its own copies are known
+    for (final path in List.of(store.uploadedFiles)) {
+      _disconnect(path);
+    }
+    store
+      ..uploadedFiles.clear()
+      ..uploadMode = false
+      ..analysing = false
+      ..initialDone = false; // back to the intro screen
+    _fresh.clear();
+    _forgetTypes();
+    _fullScanDone = false;
+    revision++;
+    await store.save();
+    unawaited(_countTypes());
+    notifyListeners();
+  }
+
+  /// The index was swapped for another one: no file type counts as analysed any more.
+  void _forgetTypes() {
+    _typeSession = false;
+    _typesLeft.clear();
+    readyTypes.clear();
+    _everReady.clear();
+    _typeList = const [];
+    _searchable = const {};
+    _typesStale = true;
   }
 
   @override

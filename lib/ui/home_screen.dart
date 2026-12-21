@@ -17,6 +17,7 @@ import 'motion.dart';
 import 'result_tile.dart';
 import 'settings_sheet.dart';
 import 'theme.dart';
+import 'uploads.dart';
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key, required this.controller});
@@ -249,7 +250,12 @@ class _HomeScreenState extends State<HomeScreen> {
       return _keywords.join(' ') == _active ? 'Add a keyword' : 'Add a keyword · Enter to search';
     }
     final ready = c.searchableTypes.length;
-    if (ready == 0) return 'Analysing your files – search opens up type by type';
+    if (ready == 0) {
+      if (c.uploadMode && c.uploadedFiles.isEmpty) return 'Upload files to search them';
+      return c.uploadMode
+          ? 'Analysing your uploaded files – search opens up type by type'
+          : 'Analysing your files – search opens up type by type';
+    }
     return ready == 1
         ? 'Type a keyword + Enter · Enter twice searches the type marked ✓'
         : 'Type a keyword + Enter · Enter twice searches the $ready types marked ✓';
@@ -370,6 +376,9 @@ class _HomeScreenState extends State<HomeScreen> {
                     ? SingleChildScrollView(
                         key: const ValueKey('start'),
                         child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                          // Narrow screens: the uploaded files (wide ones show them in the sidebar).
+                          if (!showSidebar && (c.uploadMode || c.uploadedFiles.isNotEmpty))
+                            _UploadsCard(controller: c),
                           _RecentSearches(recent: c.recent, onUse: _useRecent),
                           // Never an empty page: while the file types are being counted
                           // (just after the scan) say so; with no recent searches, what to do.
@@ -446,37 +455,57 @@ class _Sidebar extends StatelessWidget {
             ]),
           ),
           Expanded(
-            child: ListView(padding: const EdgeInsets.symmetric(horizontal: 10), children: [
-              const _SideLabel('Locations'),
-              _SideItem(
-                icon: Icons.public_rounded,
-                label: 'Everywhere',
-                selected: under == null,
-                onTap: () => onLocation(null),
-              ),
-              for (final ScanRoot r in c.roots)
-                _SideItem(
-                  icon: r.userAdded ? Icons.folder_special_outlined : Icons.folder_outlined,
-                  label: r.label,
-                  tooltip: friendlyPath(r.path),
-                  selected: under == r.path,
-                  onTap: () => onLocation(r.path),
-                ),
-              _SideItem(
-                icon: Icons.add_rounded,
-                label: 'Add folder',
-                muted: true,
-                onTap: () async {
-                  final root = await c.pickAndAddFolder();
-                  if (root != null && context.mounted) await openAnalysis(context, c, only: [root]);
-                },
-              ),
-            ]),
+            child: ListView(
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              // Upload mode searches no folders: only the uploaded files.
+              children: c.uploadMode ? [UploadedFilesPanel(controller: c, dense: true)] : _locations(context),
+            ),
           ),
           _StatusCard(controller: c),
         ]),
       ),
     );
+  }
+
+  List<Widget> _locations(BuildContext context) {
+    final c = controller;
+    return [
+      const _SideLabel('Locations'),
+      _SideItem(
+        icon: Icons.public_rounded,
+        label: 'Everywhere',
+        selected: under == null,
+        onTap: () => onLocation(null),
+      ),
+      for (final ScanRoot r in c.roots)
+        _SideItem(
+          icon: r.userAdded ? Icons.folder_special_outlined : Icons.folder_outlined,
+          label: r.label,
+          tooltip: friendlyPath(r.path),
+          selected: under == r.path,
+          onTap: () => onLocation(r.path),
+        ),
+      _SideItem(
+        icon: Icons.add_rounded,
+        label: 'Add folder',
+        muted: true,
+        onTap: () async {
+          final root = await c.pickAndAddFolder();
+          if (root != null && context.mounted) await openAnalysis(context, c, only: [root]);
+        },
+      ),
+      if (c.uploadedFiles.isEmpty)
+        _SideItem(
+          icon: Icons.upload_file_rounded,
+          label: 'Upload files',
+          muted: true,
+          onTap: () => showUploadDialog(context, c),
+        )
+      else ...[
+        const SizedBox(height: 14),
+        UploadedFilesPanel(controller: c, dense: true),
+      ],
+    ];
   }
 }
 
@@ -639,11 +668,37 @@ class _CompactHeader extends StatelessWidget {
         Text(controller.showReading ? _readingLine(controller, s.pending) : '${formatCount(s.total)} files',
             style: tt.labelMedium?.copyWith(color: cs.onSurfaceVariant)),
         IconButton(
+          tooltip: 'Upload files',
+          icon: Icon(Icons.upload_file_rounded, color: cs.onSurfaceVariant),
+          onPressed: () => showUploadDialog(context, controller),
+        ),
+        IconButton(
           tooltip: 'Settings',
           icon: Icon(Icons.settings_outlined, color: cs.onSurfaceVariant),
           onPressed: () => showSettingsSheet(context, controller),
         ),
       ]),
+    );
+  }
+}
+
+/// Narrow screens: the uploaded files above recent searches (wide screens: the sidebar).
+class _UploadsCard extends StatelessWidget {
+  const _UploadsCard({required this.controller});
+  final AppController controller;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return Container(
+      margin: const EdgeInsets.fromLTRB(24, 16, 24, 0),
+      padding: const EdgeInsets.fromLTRB(14, 12, 14, 10),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: cs.outlineVariant),
+      ),
+      child: UploadedFilesPanel(controller: controller),
     );
   }
 }

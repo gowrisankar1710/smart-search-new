@@ -14,6 +14,14 @@ import 'analysis_log.dart';
 class IndexStore {
   final Map<String, IndexedFile> files = {};
   final List<String> extraRoots = [];
+
+  /// Upload mode: only the files the user uploaded are analysed and searched – no
+  /// folders are walked or watched. Off (the default): every folder is analysed.
+  bool uploadMode = false;
+
+  /// Files the user uploaded, in the order they were added. In upload mode they are the
+  /// whole index; otherwise they are searched along with every folder.
+  final List<String> uploadedFiles = [];
   bool initialDone = false;
   bool backgroundEnabled = true;
 
@@ -106,6 +114,10 @@ class IndexStore {
     extraRoots
       ..clear()
       ..addAll(((data['extra'] as List?) ?? const []).cast<String>());
+    uploadMode = data['um'] as bool? ?? false;
+    uploadedFiles
+      ..clear()
+      ..addAll(((data['up'] as List?) ?? const []).cast<String>());
     files.clear();
     for (final f in list) {
       files[f.path] = f;
@@ -135,6 +147,8 @@ class IndexStore {
           if (lastSearchTook != null) 'took': lastSearchTook!.inMilliseconds,
         },
         'extra': List<String>.of(extraRoots),
+        'um': uploadMode,
+        'up': List<String>.of(uploadedFiles),
       };
 
   /// Each hand-over to the save helper is built on the UI thread: kept small so a save
