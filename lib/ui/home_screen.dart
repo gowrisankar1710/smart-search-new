@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 import '../app_controller.dart';
 import '../core/file_types.dart';
 import '../services/locations.dart';
+import '../services/indexer.dart';
 import '../services/recent_searches.dart';
 import '../services/search_engine.dart';
 import 'detail_panel.dart';
@@ -99,9 +100,6 @@ class _HomeScreenState extends State<HomeScreen> {
       _search(quiet: true);
     });
   }
-
-  /// Typing only edits the keyword being written; nothing is searched until Enter twice.
-  void _onChanged(String _) => setState(() {});
 
   /// Enter with a word typed: the word joins the keyword list (no search). Enter on the
   /// empty box – the second Enter – searches every keyword. Nothing is ever opened from
@@ -226,6 +224,9 @@ class _HomeScreenState extends State<HomeScreen> {
     _refresh?.cancel();
     _refresh = null;
     _query.clear();
+    _focus.requestFocus();
+    // Only a half-typed word to clear: the rest of the page stays as it is.
+    if (_keywords.isEmpty && _active.isEmpty && !_searching && _selected == null) return;
     _gen++;
     setState(() {
       _keywords.clear();
@@ -235,7 +236,6 @@ class _HomeScreenState extends State<HomeScreen> {
       _result = SearchResult.empty;
       _selected = null;
     });
-    _focus.requestFocus();
   }
 
   void _setLocation(String? path) {
@@ -265,9 +265,13 @@ class _HomeScreenState extends State<HomeScreen> {
   // or result update: the same widget object lets Flutter skip them.
   List<TypeCount>? _typesShown;
   Map<String, String> _etasShown = const {};
+  IndexProgress? _progressShown;
   late Widget _panelTypes, _typeChips;
   void _syncTypeWidgets() {
     final types = c.fileTypes();
+    // Same types, same progress: nothing to work out (thousands of types are common).
+    if (identical(types, _typesShown) && identical(c.backgroundProgress, _progressShown)) return;
+    _progressShown = c.backgroundProgress;
     final etas = _typeEstimates();
     if (identical(types, _typesShown) && _sameEtas(etas, _etasShown)) return;
     _typesShown = types;
@@ -354,7 +358,6 @@ class _HomeScreenState extends State<HomeScreen> {
                 hint: _hint(),
                 controller: _query,
                 focus: _focus,
-                onChanged: _onChanged,
                 onSubmitted: _onEnter,
                 onClear: _clear,
                 keywords: _keywords,
@@ -710,7 +713,6 @@ class _SearchField extends StatelessWidget {
     required this.hint,
     required this.controller,
     required this.focus,
-    required this.onChanged,
     required this.onSubmitted,
     required this.onClear,
     required this.keywords,
@@ -721,7 +723,6 @@ class _SearchField extends StatelessWidget {
   final String hint;
   final TextEditingController controller;
   final FocusNode focus;
-  final ValueChanged<String> onChanged;
   final VoidCallback onSubmitted;
   final VoidCallback onClear;
 
@@ -743,7 +744,8 @@ class _SearchField extends StatelessWidget {
         focusNode: focus,
         autofocus: !(Platform.isAndroid || Platform.isIOS),
         textInputAction: TextInputAction.search,
-        onChanged: onChanged,
+        // No onChanged: typing only edits the keyword being written (nothing is searched
+        // until Enter twice), so a keystroke redraws this box and never the whole page.
         onSubmitted: (_) => onSubmitted(),
         onEditingComplete: () {}, // keep focus after Enter: keywords are added one by one
         style: tt.titleMedium?.copyWith(fontWeight: FontWeight.w500),
@@ -789,13 +791,17 @@ class _SearchField extends StatelessWidget {
             ]),
           ),
           prefixIconConstraints: const BoxConstraints(minWidth: 0, minHeight: 0),
-          suffixIcon: controller.text.isNotEmpty || keywords.isNotEmpty
-              ? IconButton(
-                  tooltip: 'Clear (Esc)',
-                  icon: Icon(Icons.close_rounded, size: 20, color: cs.onSurfaceVariant),
-                  onPressed: onClear,
-                )
-              : null,
+          suffixIconConstraints: const BoxConstraints(minWidth: 0, minHeight: 0),
+          suffixIcon: ValueListenableBuilder<TextEditingValue>(
+            valueListenable: controller,
+            builder: (_, v, __) => v.text.isEmpty && keywords.isEmpty
+                ? const SizedBox.shrink()
+                : IconButton(
+                    tooltip: 'Clear (Esc)',
+                    icon: Icon(Icons.close_rounded, size: 20, color: cs.onSurfaceVariant),
+                    onPressed: onClear,
+                  ),
+          ),
           filled: true,
           fillColor: Colors.white,
           contentPadding: const EdgeInsets.symmetric(vertical: 18),

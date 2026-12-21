@@ -884,7 +884,9 @@ class Indexer {
     void emit({bool force = false}) {
       if (analysed > 0) unsaved = store.dirty = true;
       final now = DateTime.now();
-      if (!force && now.difference(lastEmit).inMilliseconds < 120) return;
+      // Each update covers every file type (thousands on some computers) on the UI
+      // thread: while someone types, clicks or scrolls, once a second is enough.
+      if (!force && now.difference(lastEmit).inMilliseconds < (UserActivity.active ? 1000 : 120)) return;
       lastEmit = now;
       if (rootsStale && now.difference(lastRecount).inSeconds >= 2) {
         rootsStale = false;

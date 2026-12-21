@@ -602,9 +602,14 @@ class AppController extends ChangeNotifier {
   IndexStats? _stats;
   DateTime _statsAt = DateTime(2000);
 
-  /// Counting 100k+ files on every repaint is wasteful – refresh at most once a second.
+  int _statsRevision = -1;
+
+  /// Counting 100k+ files on every repaint is wasteful – refresh at most once a second,
+  /// and not while someone types, clicks or scrolls (unless the index itself changed).
   IndexStats get stats {
     final now = DateTime.now();
+    if (_stats != null && _statsRevision == revision && UserActivity.active) return _stats!;
+    _statsRevision = revision;
     if (_stats != null && now.difference(_statsAt) < const Duration(seconds: 1)) return _stats!;
     _statsAt = now;
     return _stats = _computeStats();

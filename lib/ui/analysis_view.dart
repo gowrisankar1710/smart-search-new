@@ -339,15 +339,90 @@ class _Figure extends StatelessWidget {
 }
 
 /// Wide layout: every file type (.pdf, .docx…) as a tile in a grid, under an overall bar.
-/// Tiles keep their place (reading order); only the type being read shows a bar.
-class _TypePanel extends StatelessWidget {
+/// The first row never scrolls away: the types being read now, then the ones just done.
+/// (One notch of a Windows mouse wheel moves the grid by exactly one row, so a scrolled
+/// list looked unscrolled and .docx / .xlsx seemed to be missing.) The others follow in
+/// reading order, with a scrollbar that is always visible.
+class _TypePanel extends StatefulWidget {
   const _TypePanel({required this.types, required this.scanning, required this.fraction});
   final List<TypeProgress> types;
   final bool scanning;
   final double fraction;
 
   @override
+  State<_TypePanel> createState() => _TypePanelState();
+}
+
+class _TypePanelState extends State<_TypePanel> {
+  final _scroll = ScrollController();
+
+  @override
+  void dispose() {
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  static const _gap = 8.0, _tileHeight = 72.0, _barRoom = 14.0;
+
+  /// The types for the fixed row, at most [columns], in reading order.
+  static Set<TypeProgress> _pinned(List<TypeProgress> types, int columns) {
+    final reading = <TypeProgress>[], ready = <TypeProgress>[];
+    for (final t in types) {
+      final s = _stateOf(t);
+      if (s == _TypeState.reading) reading.add(t);
+      if (s == _TypeState.ready) ready.add(t);
+    }
+    return {...reading, ...ready.reversed}.take(columns).toSet();
+  }
+
+  Widget _grid(bool scanning) => LayoutBuilder(builder: (context, box) {
+        final types = widget.types;
+        final columns = math.max(1, ((box.maxWidth - _barRoom) / (280 + _gap)).ceil());
+        final pinned = scanning ? const <TypeProgress>{} : _pinned(types, columns);
+        final top = [for (final t in types) if (pinned.contains(t)) t];
+        final rest = pinned.isEmpty ? types : [for (final t in types) if (!pinned.contains(t)) t];
+        return Column(children: [
+          if (top.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(right: _barRoom, bottom: _gap),
+              child: SizedBox(
+                height: _tileHeight,
+                child: Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                  for (var i = 0; i < columns; i++) ...[
+                    if (i > 0) const SizedBox(width: _gap),
+                    Expanded(child: i < top.length ? _TypeRow(type: top[i], compact: true) : const SizedBox()),
+                  ],
+                ]),
+              ),
+            ),
+          Expanded(
+            child: ScrollConfiguration(
+              // Only the scrollbar below, not the platform's own as well.
+              behavior: ScrollConfiguration.of(context).copyWith(scrollbars: false),
+              child: Scrollbar(
+                controller: _scroll,
+                thumbVisibility: true,
+                child: GridView.builder(
+                  controller: _scroll,
+                  padding: const EdgeInsets.only(right: _barRoom),
+                  gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                    crossAxisCount: columns,
+                    mainAxisExtent: _tileHeight,
+                    mainAxisSpacing: _gap,
+                    crossAxisSpacing: _gap,
+                  ),
+                  itemCount: rest.length,
+                  itemBuilder: (_, i) => _TypeRow(type: rest[i], scanning: scanning, compact: true),
+                ),
+              ),
+            ),
+          ),
+        ]);
+      });
+
+  @override
   Widget build(BuildContext context) {
+    final _TypePanel(:types, :scanning, :fraction) = widget;
     if (types.isEmpty) return _ScanSummary(types: types);
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
@@ -382,19 +457,7 @@ class _TypePanel extends StatelessWidget {
       // While scanning there is no total yet: an empty track, not a bar that runs forever.
       _Bar(value: scanning ? 0 : fraction, color: done ? _green : _brand, height: 6),
       const SizedBox(height: 18),
-      Expanded(
-        child: GridView.builder(
-          padding: EdgeInsets.zero,
-          gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-            maxCrossAxisExtent: 280,
-            mainAxisExtent: 72,
-            mainAxisSpacing: 8,
-            crossAxisSpacing: 8,
-          ),
-          itemCount: types.length,
-          itemBuilder: (_, i) => _TypeRow(type: types[i], scanning: scanning, compact: true),
-        ),
-      ),
+      Expanded(child: _grid(scanning)),
     ]);
   }
 }

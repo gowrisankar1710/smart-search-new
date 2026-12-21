@@ -17,6 +17,11 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   // plugins.
   ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
+  // The window's own thread goes ahead of the analysis (file readers and picture
+  // threads run at normal priority): typing and clicks are answered at once even with
+  // every core busy. It is idle most of the time, so nothing else is held up.
+  ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+
   flutter::DartProject project(L"data");
 
   std::vector<std::string> command_line_arguments =
